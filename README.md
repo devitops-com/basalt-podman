@@ -2,11 +2,13 @@
 
 Runs the [Basalt](https://github.com/jesdga95/basalt) LLM server in rootless Podman, as a systemd user service.
 
-- **Image** `localhost/basalt:v<version>-<commit>` (and `:latest`): the Basalt binaries compiled inside the image from a
-  git archive of the checkout's HEAD (pinned CUDA 13.1 builder, Debian 13 runtime), the CUDA runtime and cuBLAS
-  that same builder ships, CPython 3.14.10 from the pinned uv release with the server's venv, the expert profiles,
-  draft vocabularies and Basalt's docs (its docs search and the console's assistant read them). No models, no config,
-  and nothing from the build host. It is pinned, not bit-for-bit reproducible: see [Build](#build).
+- **Image** `localhost/basalt:<tag>` (and `:latest`) built here, or `ghcr.io/devitops-com/basalt:<release tag>` (see
+  [Releases](#releases)): Basalt's release tree — the binaries, the server, the expert profiles, draft vocabularies and
+  docs, exactly as Basalt's own release archive lays them out — with the CUDA runtime and cuBLAS the engine links,
+  a CPython venv for the server (uv-managed) and a Debian 13 runtime. Built here, Basalt is compiled from the checkout's
+  HEAD (CUDA 13.1.2, Python 3.14.10); on GitHub, a gh- release is Basalt's official release archive, unchanged, with
+  the CUDA and Python of Basalt's own release build. No models, no config, nothing from the build host. Pinned, not
+  bit-for-bit reproducible: see [Build](#build).
 - **Models** mounted read-only at `/models` (default host folder `/var/cache/devai/basalt`): the `.basalt` pack and
   `basalt_config.json`. Nothing in the container can download a model or change the config. Basalt supports
   Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.6-35B-A3B, Hy4-flash, Inkling 2 Mini,
@@ -87,12 +89,13 @@ systemctl --user stop basalt-forward basalt
 
 `install.sh` saves its options in `~/.config/basalt-podman/install.conf`; a later run takes every option it is not
 given from there, so after a rebuild a plain `./install.sh --now` keeps the model folder, the published address, the
-host names and the API key. Only `--no-api-key` removes the key.
+host names and the API key. Only `--no-api-key` removes the key. The image is not saved: each run takes `--image` or
+the local build, `localhost/basalt:latest` (`./release.sh install` passes the release's image).
 
 The API: `http://<address>:8080/v1` (OpenAI and Anthropic), the stats page at `http://<address>:8080/`. Use the
 machine's LAN address (`ip -br addr`) where its host name does not resolve to it on the clients.
 
-`install.sh` options (each defaults to the last install's value, else to the default shown):
+`install.sh` options (each but `--image` defaults to the last install's value, else to the default shown):
 
 | Option | Default | |
 | --- | --- | --- |
@@ -109,44 +112,58 @@ Without `--now` the units are rewritten but running services keep their old sett
 prints the command.
 
 `build.sh` reads `BASALT_SRC` (default `~/git/basalt`; HEAD is the image's source — uncommitted changes stay out, and
-the script refuses a dirty tree unless `FORCE=1`), `BASALT_MODELS` (`qwen4exp`; `all` or a `;` list, see Basalt's
-`cmake/models.cmake`), `BUILD_JOBS` (parallel compile jobs; default Ninja's, CPU threads + 2), `CUDA_IMAGE` (builder,
-default `docker.io/nvidia/cuda:13.1.2-devel-ubuntu24.04`), `DEBIAN_IMAGE` (runtime, default
-`docker.io/library/debian:trixie-slim`), `UV_VERSION` (`0.13.13`), `PYTHON` (`3.14.10`), `IMAGE` (`localhost/basalt`;
-another name needs `install.sh --image`), `PULL` (`never`; `newer` takes the bases' updates), `IMAGE_SOURCE` (the
-source label) and `FORCE=1`. It lists older tags and the untagged leftovers of rebuilds; remove them with `podman rmi`
-once no unit uses them (`install.sh` prints the ID the units run).
+the script refuses a dirty tree unless `FORCE=1`), `BASALT_TARBALL` and `BASALT_TARBALL_COMMIT` (build from a Basalt
+release archive instead; the release workflow's way), `BASALT_MODELS` (`qwen4exp`; `all` or a `;` list, see Basalt's
+`cmake/models.cmake`), `BUILD_JOBS` (parallel compile jobs; default Ninja's, CPU threads + 2), `CUDA_IMAGE` (builder
+and CUDA libraries, default `docker.io/nvidia/cuda:13.1.2-devel-ubuntu24.04`; a release archive needs Basalt's
+runtime image), `DEBIAN_IMAGE` (runtime, default `docker.io/library/debian:trixie-slim`), `UV_VERSION` (`0.13.13`),
+`PYTHON` (`3.14.10`; a release archive needs Basalt's), `IMAGE` (`localhost/basalt`; another name needs
+`install.sh --image`), `VERSION` (the tag and version label; default `git describe` of this repository), `APT_REFRESH`
+(default the UTC date; a new value re-runs the runtime apt update and upgrade), `PULL` (`never`; `newer` takes the
+bases' updates), `IMAGE_SOURCE` (the source label) and `FORCE=1`. It lists older tags and the untagged leftovers of
+rebuilds; remove them with `podman rmi` once no unit uses them (`install.sh` prints the ID the units run).
 
 ## Build
 
-`./build.sh` stages a git archive of the checkout's HEAD (byte-identical for a given commit, so an unchanged commit
-keeps the compile cached) and assembles the image in three stages, all inside podman:
+`./build.sh` stages the Basalt source as `basalt.tar.gz` and assembles the image in three stages, all inside podman.
+Locally that source is a git archive of the Basalt checkout's HEAD (byte-identical for a given commit, so an unchanged
+commit keeps the compile cached); the release workflow passes Basalt's official release archive instead
+(`BASALT_TARBALL`).
 
 1. **pyvenv** — `debian:trixie-slim`. Downloads the pinned uv release from GitHub and verifies it against the checksum
-   asset published beside the tarball (the release is immutable on GitHub), installs the pinned CPython (`3.14.10`),
-   and builds the server's venv from HEAD's `requirements.txt`. It comes first, so a network failure stops the build
-   before the compile. The uv binary itself stays out of the final image.
-2. **builder** — `nvidia/cuda:13.1.2-devel-ubuntu24.04`. Unpacks the archive (a stand-in `git` lets Basalt stamp the real
-   commit, the one `build.sh` archived), runs cmake + Ninja (`Release`, `-DBASALT_MODELS=qwen4exp` by default) and builds only the three release
-   executables (`basalt`, `basalt-bench`, `basalt-vision`). It stages `/out` with what Basalt's release archive holds —
-   `bin`, `serve` (without its tests), `tools`, `data`, `docs` (without its web-only folders), the licences — and the
-   three CUDA libraries the engine links, from the same toolkit that compiled it. The compile tree is deleted within the
-   same step and never lands in a layer.
+   asset published beside the tarball (the release is immutable on GitHub), installs the CPython (`3.14.10` here;
+   Basalt's for a release archive), and builds the server's venv from Basalt's `requirements.txt`. It comes first, so a
+   network failure stops the build before the compile. The uv binary itself stays out of the final image.
+2. **builder** — from the source: `nvidia/cuda:13.1.2-devel-ubuntu24.04`; unpacks the archive (a stand-in `git` lets
+   Basalt stamp the real commit, the one `build.sh` archived), configures and builds as Basalt's release workflow
+   does (`Release`, no tests, the default target; `-DBASALT_MODELS=qwen4exp` by default) and packs the tree with
+   Basalt's own `tools/package_release.py`. From a release archive: Basalt's CUDA runtime image (e.g.
+   `nvidia/cuda:13.0.2-runtime-ubuntu24.04`); unpacks the archive as it is. Either way `/out` gets Basalt's release
+   layout — `bin`, `serve` (without its tests), three tools, `data`, `docs` (without its web-only folders), the
+   licences — and the three CUDA libraries the engine links, from this stage's CUDA image. The compile tree is deleted
+   within the same step and never lands in a layer.
 3. **runtime** — `debian:trixie-slim`. FFmpeg libraries for video input and socat for the forwarder; copies the tree,
    the CUDA libraries and the venv with its interpreter from the other stages; byte-compiles the Python; fails the build
-   if any of the three executables cannot resolve a library in this image (an `ldd` guard); stamps the version and
-   commit labels; sets the default user to `nobody`.
+   if any executable cannot resolve a library in this image (an `ldd` guard); stamps the version and
+   commit labels; sets the default user to `nobody`. Its apt step takes Debian's security archive straight from
+   `security.debian.org` (the build fails if that suite is missing), then `apt-get update` and `apt-get upgrade`, so
+   every package, the base image's own included, is at its newest fix.
 
 What re-runs when (with the stage caches kept): any change to a tracked Basalt file re-runs the compile; changing
 `BASALT_MODELS` or `BUILD_JOBS` re-runs only the compile; `UV_VERSION`, `PYTHON` or `requirements.txt` re-run the venv
-steps; everything else hits cached layers. The tag names the Basalt commit, not the build: rebuilding the same commit
-moves `v<version>-<commit>` and `latest` to the new image and leaves the old one untagged, which is why `install.sh`
-pins the units to the image ID.
+steps; a new commit of this repository re-runs only the final label step; the first build of each UTC day re-runs the
+runtime stage's apt update and upgrade (and the rest of that stage, not the compile: `APT_REFRESH`, default the date),
+so a cached image is at most a day behind Debian's fixes; everything else hits cached layers. The tag
+is this repository's (`VERSION`, a release tag, else `git describe`: `v0.1.0`, `v0.1.0-3-g1a2b3c4` between versions,
+`-dirty` with local changes), so a rebuild after a Basalt update keeps a describe tag and moves it and `latest` to the new image, leaving the old
+one untagged — which is why `install.sh` pins the units to the image ID. Basalt's version and commit are in the
+`com.devitops.basalt.version` and `.commit` labels.
 
 Pinned, not reproducible: the bases are tags (the release workflow records their digests in the release notes), the apt
 packages are whatever the distributions serve at build time, and nvcc output differs between builds of the same commit.
-Security fixes for the runtime base and its packages arrive with a newer base: build with `PULL=newer` from time to
-time (the release workflow always does).
+Security fixes for the runtime's packages come from the daily apt upgrade, whatever the age of the base image;
+`PULL=newer` (the release workflow always uses it) also refreshes the bases themselves, the CUDA builder's toolkit
+included.
 
 Rebuild after a Basalt change:
 
@@ -158,11 +175,13 @@ git -C ~/git/basalt pull                 # or commit / switch to what you want b
 
 ## Python
 
-The image and this project's CI use CPython 3.14.10 (from uv). That is this project's choice: Basalt itself supports
-Python 3.12 and newer and its own CI tests 3.12. The version must not change Basalt's behaviour, and checked against
-Basalt 354868317e (2026-12-11) it does not: every Python suite Basalt's CI runs — the server's 2,034 tests, the tool
-tests, the converter's 425 tests, the migration tests — gives the same result on 3.14.10 (the image's own interpreter,
-plus the host for the 16 server tests that need Node.js, `openssl` or a LAN address the container lacks) as on 3.12.
+Images built here (plain builds and rel- releases) use CPython 3.14.10 from uv. That is this project's choice: Basalt
+itself supports Python 3.12 and newer, and its CI and its release build use 3.12. The version must not change Basalt's
+behaviour, and checked against Basalt 354868317e (2026-12-11) it does not: every Python suite Basalt's CI runs — the
+server's 2,034 tests, the tool tests, the converter's 425 tests, the migration tests — gives the same result on 3.14.10
+(the image's own interpreter, plus the host for the 16 server tests that need Node.js, `openssl` or a LAN address the
+container lacks) as on 3.12. gh- releases use the Python of Basalt's own release build (3.12 at v0.7.3), read from
+Basalt's release workflow, as they use its CUDA.
 
 After a Basalt update, run its server tests on the image's interpreter (a checkout of the same commit, no network):
 
@@ -179,45 +198,63 @@ Two GitHub Actions workflows run on GitHub's own runners:
 
 - **Code scanning** (`.github/workflows/code-scan.yml`): daily (03:17 UTC), on every push to `main` and on pull
   requests. CodeQL (the workflows and the Python scripts), zizmor (workflow security), Hadolint (the Containerfile;
-  `.hadolint.yaml`), ShellCheck (`build.sh`, `install.sh`) and Trivy (misconfigurations and secrets in the repository,
-  `.trivyignore`; on the daily run also the packages of the newest published image, against that day's vulnerability
-  data). Results go to the repository's Security tab as code scanning alerts; the jobs fail only when a scanner cannot
-  run.
-- **Release** (`.github/workflows/release.yml`): pushing a tag `v*` builds the image with `build.sh` from the Basalt
-  commit pinned in `basalt.ref`, scans it with Trivy, generates an SPDX SBOM (Syft), pushes it to
-  `ghcr.io/<owner>/basalt` (tags: the release tag, `v<basalt version>-<basalt commit>` and `latest`), attests it with
-  SLSA build provenance and the SBOM (Sigstore-signed; for a public repository the signatures go to the public-good
-  Rekor transparency log; the attestations are stored beside the image), and creates a GitHub release whose notes carry
-  the digest, the base image digests and the verify and install commands. The release tag and `latest` move only after
-  both attestations succeed. A manual run (`workflow_dispatch`) is a dry run: build, scan and SBOM, nothing published
-  — run one before the first release (the compile on a 4-vCPU runner is the long part).
+  `.hadolint.yaml`), ShellCheck (`build.sh`, `install.sh`, `release.sh`) and Trivy (misconfigurations and secrets in
+  the repository, `.trivyignore`; on the daily run also the packages of the newest published image, against that day's
+  vulnerability data). Results go to the repository's Security tab as code scanning alerts; the jobs fail only when a
+  scanner cannot run.
+- **Release** (`.github/workflows/release.yml`): makes gh- releases, below.
 
-Cut a release:
+### Releases
+
+This repository's version vX.Y.Z is its packaging version: a git tag on one commit, bumped by hand when the packaging
+changes (patch for a fix, minor for a feature, major for a breaking change), not when Basalt changes. A release tag
+names both versions, and there are two kinds:
+
+| | gh-vX.Y.Z_basalt-vA.B.C | rel-vX.Y.Z_basalt-&lt;commit&gt; |
+| --- | --- | --- |
+| Basalt | an official release, its `basalt-vA.B.C-linux-x64.tar.gz` unchanged (checked against the sha256 GitHub records for it) | a commit on Basalt's main (8 hex digits), compiled here from the checkout |
+| CUDA, Python | Basalt's release build's (13.0.2 and 3.12 at v0.7.3), read from Basalt's release workflow | 13.1.2 and 3.14.10 (this project's) |
+| Built | on GitHub's runners, by the release workflow | here, by `build.sh` |
+| Published | `ghcr.io/<owner>/basalt:<tag>` and `latest` (the newest version around Basalt's newest release), SLSA build provenance and SPDX SBOM attestations, a GitHub release with the SBOM and the digest (`image.txt`), the git tag | `ghcr.io/<owner>/basalt:<tag>` (not attested, `latest` untouched), the git tag |
+| Started | daily (05:41 UTC) for each new Basalt release, by itself; `./release.sh publish` for a new vX.Y.Z | `./release.sh local` |
+
+The daily run takes the newest vX.Y.Z and Basalt's newest release; if their gh- release does not exist yet, it makes
+it (a Basalt release whose archive is not attached yet is tried again the next day). A gh- release builds the
+vX.Y.Z tag's commit, whatever main holds since; the release and its git tag come after the push and both attestations,
+and `latest` moves last, so a failed run leaves no gh- tag or release behind (a new vX.Y.Z tag that `release.sh`
+pushed stays). If only moving `latest` fails, the release is complete and `latest` stays on the previous one until the
+next release; the workflow's header has the command to move it by hand. A gh- release takes a few minutes: nothing is compiled.
+`release.sh` does every step:
 
 ```sh
-$EDITOR basalt.ref                # the Basalt commit to build (full SHA); commit the change
-git tag v1.0.0 && git push origin main v1.0.0
+./release.sh publish v0.2.0              # new packaging version: tag main's HEAD, release it around Basalt's newest
+./release.sh publish v0.2.0 --basalt-release v0.7.2 --install   # around a given Basalt release; then install it here
+./release.sh local v0.2.0                # rel-v0.2.0_basalt-<HEAD of ~/git/basalt>: build here, push, switch to it
+./release.sh dry-run                     # the GitHub build and scans of main, around Basalt's newest; publishes nothing
+./release.sh install latest              # or a gh- tag: verify both attestations, pull by digest, switch the units
 ```
 
-Verify and run a published image:
+`publish` and `local` tag a new vX.Y.Z on main's HEAD (main clean, not behind `origin/main`, the version newer than
+every one so far) and push main with the tags; an existing vX.Y.Z is released as tagged (`local` then needs HEAD to be
+that commit, since it builds this checkout). `local` also needs the Basalt checkout clean and its HEAD on Basalt's
+main on GitHub (GitHub serves fork and pull request commits under the upstream name too), and gh's `write:packages`
+scope (`gh auth refresh -s write:packages`) to push the image. Each shows what it will do and asks first; `publish`
+follows the run to the end (Ctrl-C stops following, not the run). `install` verifies both attestations of the
+release's digest with `gh attestation verify`, pulls that digest and runs the release's own
+`install.sh --image ghcr.io/<owner>/basalt@<digest> --now` with that release's unit templates (the saved install
+options stay; a later `./install.sh --now` goes back to the local `localhost/basalt:latest`).
 
-```sh
-gh attestation verify oci://ghcr.io/devitops-com/basalt@<digest> --owner devitops-com
-podman pull ghcr.io/devitops-com/basalt@<digest>
-./install.sh --image ghcr.io/devitops-com/basalt@<digest> --now
-```
-
-Actions are pinned to commit SHAs and the scanner images to digests; Dependabot proposes the action updates weekly
+Actions are pinned to commit SHAs and the tool images to digests; Dependabot proposes the action updates weekly
 (after a 7-day cooldown). Operational notes:
 
 - On first publish the `basalt` package is private: make it public in the package's settings so `podman pull` and
   `gh attestation verify` work without a login.
-- Anyone with write access can publish by pushing a `v*` tag; a tag ruleset (or a protected environment with
-  reviewers) restricts that.
+- The daily run releases without asking; anyone with write access can also start the workflow by hand. A protected
+  environment with reviewers would require an approval per release.
 - GitHub disables scheduled workflows in a public repository after 60 days without activity; re-enable them in the
   Actions tab.
-- The release pulls its bases from Docker Hub anonymously (the CUDA devel base is about 3.4 GiB compressed), which
-  counts against Docker Hub's anonymous pull limit for the runner's address.
+- A gh- release pulls Basalt's CUDA runtime image from Docker Hub anonymously (about 1.6 GiB compressed), which counts
+  against Docker Hub's anonymous pull limit for the runner's address.
 - CodeQL's default setup must stay off: it rejects the workflow's own CodeQL analysis.
 
 ## Claude Code
@@ -270,7 +307,8 @@ CLAUDE_CONFIG_DIR=$HOME/.claude-basalt claude
 ## Notes
 
 - The engine in the image stamps its real Basalt commit (10 characters, as Basalt's own builds), the same commit the
-  image's `org.opencontainers.image.revision` label and tag name.
+  image's `com.devitops.basalt.commit` label names; `org.opencontainers.image.version` and `.revision`, like the tag,
+  are this repository's (its version and commit).
 - Settings live in the model folder's `basalt_config.json`, edited on the host; restart `basalt` after a change. The
   container's command line sets `--config`, `--host 0.0.0.0`, `--port 8080`, `--totals-file` (in the cache),
   `--allowed-host` and, with a key, `--api-key-file`; they win over the config.

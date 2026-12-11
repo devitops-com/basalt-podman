@@ -3,7 +3,7 @@
 #
 # Options not given are taken from the last install (saved in ~/.config/basalt-podman/install.conf), else from the
 # defaults below, so a plain `./install.sh --now` after a rebuild keeps the model folder, the published address, the
-# host names and the API key.
+# host names and the API key. The image is not saved: it is --image's, else the local build's.
 #
 #   --model-dir DIR      models and basalt_config.json, mounted read-only (default /var/cache/devai/basalt)
 #   --cache-dir DIR      Basalt's cache, mounted read-write (default ~/.cache/basalt)

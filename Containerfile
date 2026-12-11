@@ -1,13 +1,20 @@
-# Basalt runtime image, built in three stages from a git archive of the Basalt checkout's HEAD (staged by
-# build.sh) and the versions pinned below. Nothing from the build host goes in: no host binaries, no host CUDA
-# libraries, no host uv. It is pinned, not bit-for-bit reproducible: the bases are tags (build.sh records nothing
-# more; the release workflow records their digests), the apt packages are whatever the distributions serve at build
-# time, and nvcc output differs between builds of the same commit.
+# Basalt runtime image, built in three stages from one of two Basalt sources that build.sh stages as basalt.tar.gz:
+#
+#   source    a git archive of the Basalt checkout's HEAD, compiled here (local builds and rel- releases: the CUDA
+#             devel image below, CPython 3.14.10)
+#   release   Basalt's official release archive, basalt-vX.Y.Z-linux-x64.tar.gz (gh- releases on GitHub: the CUDA
+#             runtime image and the Python that Basalt's own release build uses, passed by the release workflow)
+#
+# Either way the Basalt tree is what Basalt's release archive holds: the source build runs Basalt's own
+# tools/package_release.py. Nothing from the build host goes in: no host binaries, no host CUDA libraries, no host uv.
+# It is pinned, not bit-for-bit reproducible: the bases are tags (the release workflow records their digests), the
+# apt packages are whatever the distributions serve at build time, and nvcc output differs between builds.
 #
 #   pyvenv    installs the pinned uv release (checksum-verified against the release's .sha256 asset), the CPython
-#             it manages, and the server's venv (first, so a network failure stops the build before the compile)
-#   builder   compiles the engine in the pinned CUDA devel image (cmake + ninja; sm_120 on x86-64) and stages the
-#             release tree and the CUDA runtime libraries the engine links into /out
+#             it manages, and the server's venv from Basalt's requirements.txt
+#   builder   source: compiles the engine (cmake + ninja; sm_120 on x86-64) and packages it with Basalt's script;
+#             release: unpacks the archive. Then stages the tree and the CUDA runtime libraries the engine links
+#             (from this stage's CUDA image) into /out
 #   runtime   Debian slim: FFmpeg for video input, socat for the forwarder container, the Basalt tree, the venv,
 #             the health check
 #
@@ -51,7 +58,8 @@ ENV UV_PYTHON_INSTALL_DIR=/usr/local/python \
     UV_COMPILE_BYTECODE=1 \
     UV_NO_CACHE=1
 
-# CPython 3.14.10 is this project's choice for the server's venv (Basalt itself supports 3.12+ and tests 3.12).
+# CPython 3.14.10 is this project's choice for local builds (Basalt itself supports 3.12+ and tests 3.12); a gh-
+# release passes the version Basalt's own release build uses.
 ARG PYTHON_VERSION=3.14.10
 RUN uv python install "${PYTHON_VERSION}"
 
@@ -64,64 +72,89 @@ FROM ${CUDA_IMAGE} AS builder
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
-# The build tools; the compilers and cuobjdump (the qwen4exp kernel-stack check) come with the devel image.
-RUN apt-get update \
- && apt-get install -y --no-install-recommends cmake ninja-build \
- && rm -rf /var/lib/apt/lists/*
+# source or release (see the top). The source build needs the build tools and Python for Basalt's packaging script
+# (the compilers and cuobjdump, for the qwen4exp kernel-stack check, come with the devel image); the release build
+# needs nothing here: its CUDA image is only where the runtime libraries come from.
+ARG BASALT_FROM=source
+RUN if [ "${BASALT_FROM}" = source ]; then \
+        apt-get update \
+     && apt-get install -y --no-install-recommends cmake ninja-build python3 \
+     && rm -rf /var/lib/apt/lists/*; \
+    fi
 
 # Basalt stamps its commit with `git rev-parse --short=10 HEAD` and a dirty check (cmake/git_stamp.cmake). The source
 # is a git archive of HEAD (byte-identical for a commit, so an unchanged commit keeps the compile cached), which has no
 # .git: this stand-in answers those two questions with the commit build.sh archived — clean by construction — and
-# refuses anything else. It exists only in this stage.
+# refuses anything else. It exists only in this stage (and is unused by a release build: that binary is stamped).
 ARG BASALT_COMMIT=unknown
 RUN printf '#!/bin/sh\ncase "$*" in\n  *"rev-parse --short=10 HEAD"*) echo "%s" ;;\n  *"status --porcelain"*) ;;\n  *) echo "git stand-in: $*" >&2; exit 1 ;;\nesac\n' \
         "${BASALT_COMMIT}" > /usr/local/bin/git \
  && chmod 0755 /usr/local/bin/git
 
-# Models compiled into the engine (cmake -DBASALT_MODELS): "all" builds every model; a semicolon list of
-# architecture ids from Basalt's cmake/models.cmake builds only those. Only the three release executables are
-# built — the test suite stays out.
+# Source build only. Models compiled into the engine (cmake -DBASALT_MODELS): "all" builds every model (as Basalt's
+# release does); a semicolon list of architecture ids from Basalt's cmake/models.cmake builds only those.
 ARG BASALT_MODELS=qwen4exp
 
-# Parallel compile jobs; empty = Ninja's default (CPU threads + 2). Lower it where the compile would be OOM-killed:
-# BUILD_JOBS=8 ./build.sh.
+# Source build only. Parallel compile jobs; empty = Ninja's default (CPU threads + 2). Lower it where the compile would
+# be OOM-killed: BUILD_JOBS=8 ./build.sh.
 ARG BUILD_JOBS=
 
 # One RUN for extract, build and staging, so the build tree (GiB of objects and temporaries) never lands in a
-# layer: /out holds exactly what the runtime stage copies. The staged tree is what Basalt's release archive holds
-# (tools/package_release.py): bin, serve without its tests, tools, data, docs without its web-only folders.
-COPY basalt-src.tar.gz /tmp/basalt-src.tar.gz
+# layer: /out holds exactly what the runtime stage copies. The source build configures and builds as Basalt's
+# release workflow does (Release, no tests, the default target) and packs the tree with Basalt's own
+# tools/package_release.py, so both builds stage the same layout: bin, serve without its tests, three tools, the
+# profiles, draft vocabularies and bench fixtures, docs without its web-only folders, the licences.
+COPY basalt.tar.gz /tmp/basalt.tar.gz
 RUN set -eux; \
-    mkdir /src; \
-    tar -xzf /tmp/basalt-src.tar.gz -C /src; \
-    rm /tmp/basalt-src.tar.gz; \
-    cmake -S /src -B /src/build -G Ninja \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DBASALT_MODELS="${BASALT_MODELS}"; \
-    if [ -n "${BUILD_JOBS}" ]; then jobs="-j${BUILD_JOBS}"; else jobs=""; fi; \
-    cmake --build /src/build $jobs --target basalt basalt-bench basalt-vision; \
-    mkdir -p /out; \
-    cp -a /src/bin /src/serve /src/tools /src/data /out/; \
-    rm -rf /out/serve/tests; \
-    tar -C /src -cf - --exclude=docs/img --exclude=docs/community --exclude=docs/assets docs | tar -C /out -xf -; \
-    cp /src/requirements.txt /src/LICENSE /src/THIRD_PARTY_LICENSES /out/; \
+    mkdir -p /out/basalt; \
+    case "${BASALT_FROM}" in \
+      source) \
+        mkdir /src; \
+        tar -xzf /tmp/basalt.tar.gz -C /src; \
+        cmake -S /src -B /src/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=OFF \
+            -DBASALT_MODELS="${BASALT_MODELS}"; \
+        if [ -n "${BUILD_JOBS}" ]; then jobs="-j${BUILD_JOBS}"; else jobs=""; fi; \
+        cmake --build /src/build $jobs; \
+        version=$(sed -n 's/^project(basalt VERSION \([0-9.]*\).*/\1/p' /src/CMakeLists.txt | head -1); \
+        case "$(uname -m)" in x86_64) platform=linux-x64 ;; aarch64) platform=linux-arm64 ;; *) exit 1 ;; esac; \
+        python3 /src/tools/package_release.py --tag "v${version}" --platform "${platform}" --root /src --out /tmp/dist; \
+        tar -xzf "/tmp/dist/basalt-v${version}-${platform}.tar.gz" -C /out/basalt --strip-components=1 --no-same-owner; \
+        rm -rf /src /tmp/dist ;; \
+      release) \
+        tar -xzf /tmp/basalt.tar.gz -C /out/basalt --strip-components=1 --no-same-owner ;; \
+      *) echo "BASALT_FROM must be source or release, not ${BASALT_FROM}" >&2; exit 1 ;; \
+    esac; \
+    rm /tmp/basalt.tar.gz; \
+    test -x /out/basalt/bin/basalt; \
     mkdir /out/cuda-lib; \
     cp -L /usr/local/cuda/lib64/libcudart.so.13 \
           /usr/local/cuda/lib64/libcublas.so.13 \
           /usr/local/cuda/lib64/libcublasLt.so.13 \
-          /out/cuda-lib/; \
-    rm -rf /src
+          /out/cuda-lib/
 
 # ---------------------------------------------------------------- runtime stage
 FROM ${DEBIAN_IMAGE} AS runtime
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
-# FFmpeg 7 (Basalt loads FFmpeg 6, 7 or 8 at run time) for video input; socat for the forwarder container, which
-# publishes the port while the server's own container has no route out. No system Python: the venv's interpreter
-# is the uv-managed CPython under /usr/local/python, copied from the pyvenv stage. Security updates of these and of
-# the base arrive with a newer base: build with PULL=newer from time to time.
-RUN apt-get update \
+# Every package at its newest fix, the base image's own included: the security archive straight from
+# security.debian.org (the base lists it under its deb.debian.org CDN name; the build fails if the suite is not in
+# the indexes apt loaded), then upgrade, then FFmpeg 7 (Basalt loads FFmpeg 6, 7 or 8 at run time) for video input
+# and socat for the forwarder container, which publishes the port while the server's own container has no route out.
+# No system Python: the venv's interpreter is the uv-managed CPython under /usr/local/python, from the pyvenv stage.
+# APT_REFRESH (build.sh passes the UTC date) re-runs this step — and the rest of this stage, not the compile — on the
+# first build of each day, so a cached image is at most a day behind Debian's security fixes.
+ARG APT_REFRESH=unset
+RUN echo "apt refresh: ${APT_REFRESH}" \
+ && sed -i 's|^URIs: http://deb\.debian\.org/debian-security$|URIs: http://security.debian.org/debian-security|' \
+        /etc/apt/sources.list.d/debian.sources \
+ && apt-get update \
+ && codename=$(. /etc/os-release && echo "$VERSION_CODENAME") \
+ && { apt-cache policy | grep -q "http://security\.debian\.org/debian-security ${codename}-security/main" \
+      || { echo "no ${codename}-security from security.debian.org in the apt indexes" >&2; exit 1; }; } \
+ && apt-get upgrade -y \
  && apt-get install -y --no-install-recommends \
         socat libavcodec61 libavformat61 libavutil59 libswscale8 \
  && rm -rf /var/lib/apt/lists/*
@@ -148,34 +181,34 @@ ENV PATH=/opt/basalt/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 
-# The runtime tree. It changes with every commit, so it comes after the stable layers. One COPY per tree: with
-# several directory sources and one destination, buildah would merge their CONTENTS flat into it.
-COPY --from=builder /out/bin /opt/basalt/bin
-COPY --from=builder /out/serve/ /opt/basalt/serve/
-COPY --from=builder /out/tools/ /opt/basalt/tools/
-COPY --from=builder /out/data/ /opt/basalt/data/
-COPY --from=builder /out/docs/ /opt/basalt/docs/
-COPY --from=builder /out/requirements.txt /out/LICENSE /out/THIRD_PARTY_LICENSES /opt/basalt/
+# The Basalt tree (Basalt's release layout). It changes with every Basalt commit, so it comes after the stable
+# layers; it merges into /opt/basalt beside the venv.
+COPY --from=builder /out/basalt/ /opt/basalt/
 RUN /opt/basalt/.venv/bin/python -m compileall -q /opt/basalt/serve /opt/basalt/tools
 
-# Every library the three executables link must resolve in this image.
+# Every library each executable links must resolve in this image.
 RUN set -eux; \
-    missing=$(ldd /opt/basalt/bin/basalt /opt/basalt/bin/basalt-vision /opt/basalt/bin/basalt-bench \
-              | grep 'not found' || true); \
+    missing=$(ldd /opt/basalt/bin/* | grep 'not found' || true); \
     [ -z "$missing" ] || { echo "unresolved libraries: $missing" >&2; exit 1; }
 
 ARG BASALT_VERSION=unknown
 ARG BASALT_COMMIT=unknown
-# source is this packaging repository (the registry links the package to it); url is upstream Basalt, whose commit
-# the revision label names.
+# The image's own identity is this packaging repository's: version (the release tag, gh-vX.Y.Z_basalt-vA.B.C or
+# rel-vX.Y.Z_basalt-<commit>, or `git describe` for a plain local build), revision (its commit) and source (the
+# registry links the package to it). The Basalt it carries is named by
+# the com.devitops.basalt.* labels; url points to upstream Basalt.
+ARG IMAGE_VERSION=unknown
+ARG IMAGE_REVISION=unknown
 ARG IMAGE_SOURCE=https://github.com/devitops-com/basalt-podman
 LABEL org.opencontainers.image.title="basalt" \
       org.opencontainers.image.description="Basalt LLM inference server for NVIDIA Blackwell" \
-      org.opencontainers.image.version="${BASALT_VERSION}" \
-      org.opencontainers.image.revision="${BASALT_COMMIT}" \
+      org.opencontainers.image.version="${IMAGE_VERSION}" \
+      org.opencontainers.image.revision="${IMAGE_REVISION}" \
       org.opencontainers.image.source="${IMAGE_SOURCE}" \
       org.opencontainers.image.url="https://github.com/jesdga95/basalt" \
-      org.opencontainers.image.licenses="MIT"
+      org.opencontainers.image.licenses="MIT" \
+      com.devitops.basalt.version="${BASALT_VERSION}" \
+      com.devitops.basalt.commit="${BASALT_COMMIT}"
 
 # Not root by default: a plain `podman run` gets nobody; the Quadlet unit runs the server as the host user's id
 # (UserNS=keep-id with User=<uid>:<gid>) so the cache mount's files stay the user's own.

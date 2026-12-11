@@ -1,4 +1,0 @@
-# The Basalt commit the release workflow builds (.github/workflows/release.yml): the GitHub repository and the full
-# 40-character commit SHA. Change the commit, commit this file, then push a release tag.
-repo=jesdga95/basalt
-commit=354868317e0a41d0bb64210a915d813ecc85e2ba

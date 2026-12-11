@@ -1,90 +1,221 @@
-# Release: build the image on GitHub's runners with the same build.sh as on any host, scan it, publish it to
-# ghcr.io/<owner>/basalt, attest it (SLSA build provenance and an SPDX SBOM; Sigstore-signed, in the public-good
-# Rekor transparency log for a public repository, stored beside the image) and create a GitHub release.
+# Release gh-vX.Y.Z_basalt-vA.B.C: this repository's packaging version vX.Y.Z (a git tag) around Basalt's official
+# release vA.B.C. Built on GitHub's runners from Basalt's own release archive (basalt-vA.B.C-linux-x64.tar.gz, checked
+# against the sha256 GitHub records for it), never from source, with the CUDA runtime libraries and the Python that
+# Basalt's release build uses (read from Basalt's release workflow at that tag). Then scanned (Trivy), described
+# (SPDX SBOM, Syft), pushed to ghcr.io/<owner>/basalt:<release tag>, attested (SLSA build provenance and the SBOM;
+# Sigstore-signed, in the public-good Rekor transparency log for a public repository, stored beside the image), released
+# on GitHub (the release creates the git tag on vX.Y.Z's commit), and :latest moved last.
 #
-#   push a tag v*        full release: image tags <tag>, v<basalt version>-<basalt commit> and latest
-#   workflow_dispatch    dry run: build, scan and SBOM only; nothing is pushed, attested or released
+#   schedule           daily: when Basalt has published a release that the newest vX.Y.Z has no gh- release for, make
+#                      it; otherwise do nothing
+#   workflow_dispatch  ./release.sh publish (a new vX.Y.Z: it creates and pushes the tag first) or dry-run; inputs
+#                      below. A dry run builds, scans and writes the SBOM, and publishes nothing; without a version
+#                      it builds the dispatched branch as it is.
 #
-# The Basalt commit comes from basalt.ref. Verify a published image with
-#   gh attestation verify oci://ghcr.io/<owner>/basalt@<digest> --owner <owner>
+# A run that fails before the release leaves no gh- tag or release (at most an unreferenced ghcr.io image that a new run
+# overwrites; the vX.Y.Z tag release.sh pushed stays, as it should). One that fails moving :latest leaves a complete
+# release with :latest still on the previous one, and no later run retries that: move it by hand with
+#   skopeo copy --preserve-digests docker://ghcr.io/<owner>/basalt@<digest> docker://ghcr.io/<owner>/basalt:latest
+# (the digest is the release's image.txt; needs a podman login to ghcr.io with write:packages). Verify an image with
+#   gh attestation verify oci://ghcr.io/<owner>/basalt@<digest> --repo <owner>/<repository>
 name: Release
 
 on:
-  push:
-    tags: ["v*"]
+  schedule:
+    - cron: "41 5 * * *"
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Packaging version vX.Y.Z (its tag must exist; release.sh publish creates it). Empty: the newest"
+        type: string
+        required: false
+        default: ""
+      basalt_release:
+        description: "Basalt release vA.B.C. Empty: Basalt's newest"
+        type: string
+        required: false
+        default: ""
+      dry_run:
+        description: "Build and scan only, publish nothing"
+        type: boolean
+        required: false
+        default: false
 
 permissions: {}
 
-# One release at a time: two tags pushed together would otherwise race for :latest.
+# bash -eo pipefail: a failing command anywhere in a pipeline fails the step.
+defaults:
+  run:
+    shell: bash
+
+# One release at a time: two would otherwise race for :latest and the tag checks.
 concurrency:
   group: release
   cancel-in-progress: false
 
 env:
-  # Fully qualified bases (podman pulls them; a short name would need short-name resolution on the runner).
-  CUDA_IMAGE: docker.io/nvidia/cuda:13.1.2-devel-ubuntu24.04
+  BASALT_REPO: jesdga95/basalt
+  # Fully qualified runtime base (podman pulls it; a short name would need short-name resolution on the runner).
   DEBIAN_IMAGE: docker.io/library/debian:trixie-slim
-  # Scanner images, pinned by digest (the tag is for people).
+  # Tool images, pinned by digest (the tag is for people).
   TRIVY_IMAGE: ghcr.io/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
   SYFT_IMAGE: docker.io/anchore/syft:v1.57.2@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a
-  # Parallel nvcc jobs in the compile: the standard runner has 4 CPUs and 16 GB; lower it if a compile is OOM-killed.
-  BUILD_JOBS: "4"
-  # A tag push publishes; a manual run is a dry run.
-  PUBLISH: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+  YQ_IMAGE: docker.io/mikefarah/yq:4.54.3@sha256:7834187596ad56fd5a81436114e0b0b9dd54c91bb43946d1f7145b2be5f9c3d2
 
 jobs:
+  plan:
+    name: What to release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      skip: ${{ steps.plan.outputs.skip }}
+      publish: ${{ steps.plan.outputs.publish }}
+      latest: ${{ steps.plan.outputs.latest }}
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      version_commit: ${{ steps.plan.outputs.version_commit }}
+      basalt_tag: ${{ steps.plan.outputs.basalt_tag }}
+      basalt_commit: ${{ steps.plan.outputs.basalt_commit }}
+      asset: ${{ steps.plan.outputs.asset }}
+      asset_digest: ${{ steps.plan.outputs.asset_digest }}
+      cuda: ${{ steps.plan.outputs.cuda }}
+      cuda_image: ${{ steps.plan.outputs.cuda_image }}
+      python: ${{ steps.plan.outputs.python }}
+    steps:
+      - name: Packaging version, Basalt release, Basalt's CUDA and Python
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          VERSION_IN: ${{ inputs.version }}
+          BASALT_IN: ${{ inputs.basalt_release }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          skip() { echo "::notice::$*"; echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0; }
+          out() { echo "$1=$2" >> "$GITHUB_OUTPUT"; }
+          semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+
+          # This repository's tags: the packaging versions vX.Y.Z, and the releases made already.
+          refs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/" --jq '.[].ref') \
+              || fail "cannot list this repository's tags"
+          versions=$(grep -E '^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$' <<< "$refs" | cut -d/ -f3 | sort -V || true)
+          newest_version=$(tail -1 <<< "$versions")
+          if [ -n "$VERSION_IN" ]; then
+            [[ $VERSION_IN =~ $semver ]] || fail "version '$VERSION_IN' is not vX.Y.Z"
+            grep -qxF "$VERSION_IN" <<< "$versions" || fail "no tag $VERSION_IN (./release.sh publish creates it)"
+            version=$VERSION_IN
+          elif [ "$DRY_RUN" = true ]; then
+            version=            # a dry run without a version builds the dispatched branch as it is
+          else
+            version=$newest_version
+            [ -n "$version" ] || skip "no packaging version yet: ./release.sh publish v0.1.0 makes the first release"
+          fi
+
+          # The Basalt release: named, or Basalt's newest (GitHub's "latest": no drafts, no pre-releases).
+          latest_rel=$(gh api "repos/$BASALT_REPO/releases/latest") || fail "cannot read $BASALT_REPO's newest release"
+          if [ -n "$BASALT_IN" ]; then
+            [[ $BASALT_IN =~ $semver ]] || fail "basalt_release '$BASALT_IN' is not vA.B.C"
+            rel=$(gh api "repos/$BASALT_REPO/releases/tags/$BASALT_IN") || fail "$BASALT_REPO has no release $BASALT_IN"
+          else
+            rel=$latest_rel
+          fi
+          basalt_tag=$(jq -r .tag_name <<< "$rel")
+          [[ $basalt_tag =~ $semver ]] || fail "unexpected Basalt release tag '$basalt_tag'"
+          [ "$(jq -r '.draft or .prerelease' <<< "$rel")" = false ] || fail "Basalt $basalt_tag is a draft or a pre-release"
+          asset="basalt-${basalt_tag}-linux-x64.tar.gz"
+          digest=$(jq -r --arg n "$asset" '.assets[] | select(.name == $n) | .digest // empty' <<< "$rel")
+          if [ -z "$digest" ]; then
+            [ "$EVENT" != schedule ] || skip "Basalt $basalt_tag has no $asset (yet): the next run tries again"
+            fail "Basalt $basalt_tag has no $asset"
+          fi
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || fail "unexpected digest '$digest' for $asset"
+          basalt_commit=$(gh api "repos/$BASALT_REPO/commits/$basalt_tag" --jq .sha) || fail "cannot resolve $basalt_tag"
+
+          # The release tag; one that exists is done (the daily run's normal case).
+          tag=
+          if [ -n "$version" ]; then
+            tag="gh-${version}_basalt-${basalt_tag}"
+            if grep -qxF "refs/tags/$tag" <<< "$refs"; then
+              [ "$EVENT" != schedule ] || skip "$tag is released already"
+              [ "$DRY_RUN" = true ] || fail "$tag exists already"
+            fi
+          fi
+
+          # The CUDA and Python of Basalt's own linux-x64 release build, from its release workflow at that tag.
+          gh api "repos/$BASALT_REPO/contents/.github/workflows/release.yml?ref=$basalt_tag" --jq .content \
+              | base64 -d > "$RUNNER_TEMP/basalt-release.yml" || fail "cannot read Basalt's release workflow at $basalt_tag"
+          yq() { docker run --rm -i --network none "$YQ_IMAGE" "$1" < "$RUNNER_TEMP/basalt-release.yml"; }
+          entry='.jobs[].strategy.matrix.include[] | select(.platform == "linux-x64")'
+          cuda=$(yq "$entry | (.cuda_version // \"\")" | sed -n 1p)
+          [ -n "$cuda" ] || cuda=$(yq '.env.CUDA_VERSION')
+          python=$(yq '[.jobs[].steps[] | select((.uses // "") | test("setup-python")) | .with."python-version"] | .[0]')
+          os=$(yq "$entry | .os" | sed -n 1p)
+          [[ $cuda =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "cannot read Basalt's CUDA version at $basalt_tag ('$cuda')"
+          [[ $python =~ ^3\.[0-9]+(\.[0-9]+)?$ ]] || fail "cannot read Basalt's Python version at $basalt_tag ('$python')"
+          [[ $os =~ ^ubuntu-([0-9]+\.[0-9]+)$ ]] || fail "unexpected runner '$os' for Basalt's linux-x64 build"
+          cuda_image="docker.io/nvidia/cuda:${cuda}-runtime-ubuntu${BASH_REMATCH[1]}"
+
+          # :latest and GitHub's "Latest" go to the newest version around Basalt's newest release only.
+          latest=false
+          if [ "$version" = "$newest_version" ] && [ "$basalt_tag" = "$(jq -r .tag_name <<< "$latest_rel")" ]; then latest=true; fi
+          if [ -n "$version" ]; then
+            version_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$version" --jq .sha) || fail "cannot resolve $version"
+          else
+            version_commit=$GITHUB_SHA
+          fi
+          if [ "$DRY_RUN" = true ]; then out publish false; else out publish true; fi
+          out skip false; out latest "$latest"; out tag "$tag"; out version "$version"; out version_commit "$version_commit"
+          out basalt_tag "$basalt_tag"; out basalt_commit "$basalt_commit"; out asset "$asset"; out asset_digest "$digest"
+          out cuda "$cuda"; out cuda_image "$cuda_image"; out python "$python"
+          echo "${tag:-dry run of $GITHUB_SHA}: Basalt $basalt_tag ($basalt_commit, $asset $digest), CUDA $cuda ($cuda_image), Python $python; latest=$latest dry_run=$DRY_RUN"
+
   release:
     name: Build, scan, publish and attest
+    needs: plan
+    if: needs.plan.outputs.skip != 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
+    timeout-minutes: 90
     permissions:
-      contents: write          # the GitHub release
+      contents: write          # the GitHub release and its tag
       packages: write          # push to ghcr.io
       id-token: write          # sign the attestations (Sigstore)
       attestations: write      # store the attestations
       security-events: write   # upload the image scan
+    env:
+      PUBLISH: ${{ needs.plan.outputs.publish }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      VERSION_COMMIT: ${{ needs.plan.outputs.version_commit }}
+      BASALT_TAG: ${{ needs.plan.outputs.basalt_tag }}
+      BASALT_COMMIT: ${{ needs.plan.outputs.basalt_commit }}
+      ASSET: ${{ needs.plan.outputs.asset }}
+      ASSET_DIGEST: ${{ needs.plan.outputs.asset_digest }}
+      CUDA: ${{ needs.plan.outputs.cuda }}
+      CUDA_IMAGE: ${{ needs.plan.outputs.cuda_image }}
+      PYTHON: ${{ needs.plan.outputs.python }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.plan.outputs.version_commit }}
           persist-credentials: false
 
-      - name: Read the pinned Basalt commit, check the tag
-        id: pin
+      - name: Basalt's release archive
         env:
-          REF_NAME: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          repo=$(sed -n 's/^repo=//p' basalt.ref)
-          commit=$(sed -n 's/^commit=//p' basalt.ref)
-          [[ $repo =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "::error file=basalt.ref::repo must be owner/name"; exit 1; }
-          [[ $commit =~ ^[0-9a-f]{40}$ ]] || { echo "::error file=basalt.ref::commit must be a full 40-character SHA"; exit 1; }
-          # The release tag becomes an image tag: check it now, not after the compile.
-          if [ "$PUBLISH" = true ] && ! [[ $REF_NAME =~ ^v[A-Za-z0-9._-]{0,127}$ ]]; then
-            echo "::error::tag $REF_NAME is not a valid image tag (v followed by letters, digits, '.', '_', '-')"; exit 1
-          fi
-          {
-            echo "repo=$repo"
-            echo "commit=$commit"
-            echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/basalt"
-          } >> "$GITHUB_OUTPUT"
+          gh release download "$BASALT_TAG" -R "$BASALT_REPO" --pattern "$ASSET" -D "$RUNNER_TEMP"
+          got="sha256:$(sha256sum "$RUNNER_TEMP/$ASSET" | cut -d' ' -f1)"
+          [ "$got" = "$ASSET_DIGEST" ] || { echo "::error::$ASSET is $got, GitHub records $ASSET_DIGEST"; exit 1; }
+          echo "$ASSET $got"
 
-      - name: Check out Basalt at that commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ steps.pin.outputs.repo }}
-          ref: ${{ steps.pin.outputs.commit }}
-          path: basalt-src
-          persist-credentials: false
-
-      - name: Make room for the build
-        # The CUDA devel base and the compile need tens of GB: drop preinstalled toolchains the build does not use
-        # and keep podman's storage on the larger of / and /mnt. First record the runner's CPUs and memory: the
-        # compile runs BUILD_JOBS parallel nvcc jobs, and an OOM-killed compile is diagnosed from these lines.
+      - name: Storage for the build
+        # podman's storage on the larger of / and /mnt; first record the runner's CPUs and memory.
         run: |
-          echo "runner: $(nproc) CPUs ($(lscpu | sed -n 's/^Model name: *//p')), BUILD_JOBS=$BUILD_JOBS"
+          echo "runner: $(nproc) CPUs ($(lscpu | sed -n 's/^Model name: *//p'))"
           free -h
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
-          docker system prune -af > /dev/null
           root_free=$(df --output=avail -k / | tail -1); mnt_free=$(df --output=avail -k /mnt 2>/dev/null | tail -1 || echo 0)
           if [ "${mnt_free:-0}" -gt "$root_free" ]; then store=/mnt/containers; else store=$HOME/containers; fi
           sudo mkdir -p "$store" && sudo chown "$(id -u):$(id -g)" "$store"
@@ -94,24 +225,21 @@ jobs:
           podman info --format 'podman {{.Version.Version}}, storage {{.Store.GraphRoot}} ({{.Store.GraphDriverName}})'
           df -h / /mnt || true
 
-      - name: Build with build.sh
+      - name: Build with build.sh (from the release archive)
         env:
-          BASALT_SRC: ${{ github.workspace }}/basalt-src
-          IMAGE: ${{ steps.pin.outputs.image }}
+          IMAGE: ghcr.io/${{ github.repository_owner }}/basalt
           IMAGE_SOURCE: ${{ github.server_url }}/${{ github.repository }}
-          PULL: newer
-        run: ./build.sh
+        run: |
+          IMAGE=${IMAGE,,} BASALT_TARBALL="$RUNNER_TEMP/$ASSET" BASALT_TARBALL_COMMIT="$BASALT_COMMIT" \
+            VERSION="$TAG" PULL=newer ./build.sh
+          echo "IMAGE=${IMAGE,,}" >> "$GITHUB_ENV"
 
       - name: Image facts and archive
         id: facts
-        env:
-          IMAGE: ${{ steps.pin.outputs.image }}
         run: |
-          version=$(podman image inspect "$IMAGE:latest" --format '{{index .Labels "org.opencontainers.image.version"}}')
-          revision=$(podman image inspect "$IMAGE:latest" --format '{{index .Labels "org.opencontainers.image.revision"}}')
-          echo "build_tag=$version-$revision" >> "$GITHUB_OUTPUT"
-          # The bases are tags: record the digests this build used.
+          # Basalt's version, and the digests of the bases this build used (they are tags).
           {
+            echo "basalt_version=$(podman image inspect "$IMAGE:latest" --format '{{index .Labels "com.devitops.basalt.version"}}')"
             echo "cuda_base=$(podman image inspect "$CUDA_IMAGE" --format '{{.Digest}}')"
             echo "debian_base=$(podman image inspect "$DEBIAN_IMAGE" --format '{{.Digest}}')"
           } >> "$GITHUB_OUTPUT"
@@ -146,21 +274,18 @@ jobs:
             sbom.spdx.json
             trivy-image.sarif
 
-      # Publishing: push the build tag only, attest it, and move the release tag and :latest only after both
-      # attestations succeeded, so a failure never leaves an unattested :latest behind.
-      - name: Push the build tag to ghcr.io
+      # Publishing: push the release tag, attest that digest, create the release and its git tag, and move :latest
+      # last, so a failure never leaves an unattested image under :latest or a git tag without a release.
+      - name: Push to ghcr.io
         id: push
         if: env.PUBLISH == 'true'
         env:
-          IMAGE: ${{ steps.pin.outputs.image }}
-          BUILD_TAG: ${{ steps.facts.outputs.build_tag }}
           GH_TOKEN: ${{ github.token }}
         run: |
           echo "$GH_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           # actions/attest pushes the attestations with the credentials in ~/.docker/config.json only.
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          podman tag "$IMAGE:latest" "$IMAGE:$BUILD_TAG"
-          podman push --digestfile digest "$IMAGE:$BUILD_TAG"
+          podman push --digestfile digest "$IMAGE:$TAG"
           echo "digest=$(cat digest)" >> "$GITHUB_OUTPUT"
 
       - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
@@ -173,7 +298,7 @@ jobs:
         if: env.PUBLISH == 'true'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-name: ${{ steps.pin.outputs.image }}
+          subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
           create-storage-record: false
@@ -182,57 +307,48 @@ jobs:
         if: env.PUBLISH == 'true'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-name: ${{ steps.pin.outputs.image }}
+          subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.push.outputs.digest }}
           sbom-path: sbom.spdx.json
           push-to-registry: true
           create-storage-record: false
 
-      - name: Push the release tag and latest
-        if: env.PUBLISH == 'true'
-        env:
-          IMAGE: ${{ steps.pin.outputs.image }}
-          RELEASE_TAG: ${{ github.ref_name }}
-          DIGEST: ${{ steps.push.outputs.digest }}
-        run: |
-          podman tag "$IMAGE:latest" "$IMAGE:$RELEASE_TAG"
-          for t in "$RELEASE_TAG" latest; do
-            podman push --digestfile "digest-$t" "$IMAGE:$t"
-            [ "$(cat "digest-$t")" = "$DIGEST" ] || { echo "::error::$t was pushed as $(cat "digest-$t"), not $DIGEST"; exit 1; }
-          done
-
-      - name: GitHub release
+      - name: GitHub release and tag
         if: env.PUBLISH == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          IMAGE: ${{ steps.pin.outputs.image }}
           DIGEST: ${{ steps.push.outputs.digest }}
-          BUILD_TAG: ${{ steps.facts.outputs.build_tag }}
-          RELEASE_TAG: ${{ github.ref_name }}
-          BASALT_REPO: ${{ steps.pin.outputs.repo }}
-          BASALT_COMMIT: ${{ steps.pin.outputs.commit }}
+          LATEST: ${{ needs.plan.outputs.latest }}
+          BASALT_VERSION: ${{ steps.facts.outputs.basalt_version }}
           CUDA_BASE: ${{ steps.facts.outputs.cuda_base }}
           DEBIAN_BASE: ${{ steps.facts.outputs.debian_base }}
         run: |
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          echo "$IMAGE@$DIGEST" > image.txt
           cat > notes.md <<EOF
-          Basalt ${BUILD_TAG%%-*} from [${BASALT_REPO}@${BASALT_COMMIT:0:9}](https://github.com/${BASALT_REPO}/commit/${BASALT_COMMIT}), built on GitHub's runners by this release's workflow.
+          Basalt [${BASALT_TAG}](https://github.com/${BASALT_REPO}/releases/tag/${BASALT_TAG}) (\`${BASALT_VERSION}\`, commit [${BASALT_COMMIT:0:10}](https://github.com/${BASALT_REPO}/commit/${BASALT_COMMIT})), its official \`${ASSET}\` (\`${ASSET_DIGEST}\`) unchanged, packaged by [${VERSION}](https://github.com/${GITHUB_REPOSITORY}/tree/${VERSION}) with the CUDA ${CUDA} runtime libraries and Python ${PYTHON} that Basalt's release build uses, by [this workflow run](${run_url}).
 
           | | |
           | --- | --- |
-          | Image | \`${IMAGE}@${DIGEST}\` |
-          | Tags | \`${RELEASE_TAG}\`, \`${BUILD_TAG}\`, \`latest\` |
+          | Image | \`${IMAGE}:${TAG}\` = \`${IMAGE}@${DIGEST}\` (also in \`image.txt\`) |
           | Attestations | SLSA build provenance and an SPDX SBOM (\`sbom.spdx.json\`, also attached) |
-          | Bases | builder \`${CUDA_IMAGE}@${CUDA_BASE}\`, runtime \`${DEBIAN_IMAGE}@${DEBIAN_BASE}\` |
+          | Bases | CUDA libraries from \`${CUDA_IMAGE}@${CUDA_BASE}\`, runtime \`${DEBIAN_IMAGE}@${DEBIAN_BASE}\` |
 
-          Verify, pull and run (in a checkout of this release's tag):
-
-          \`\`\`sh
-          gh attestation verify oci://${IMAGE}@${DIGEST} --owner ${GITHUB_REPOSITORY_OWNER}
-          podman pull ${IMAGE}@${DIGEST}
-          ./install.sh --image ${IMAGE}@${DIGEST} --now
-          \`\`\`
-
-          The units then run exactly this digest; \`install.sh\` takes \`--api-key-file\` and its other options as usual.
+          Install it on a host with this repository checked out: \`./release.sh install ${TAG}\` (verifies both
+          attestations, pulls this digest, switches the units to it with this release's install.sh). Verify by hand:
+          \`gh attestation verify oci://${IMAGE}@${DIGEST} --repo ${GITHUB_REPOSITORY}\`.
           EOF
-          gh release create "$RELEASE_TAG" --verify-tag --title "basalt-podman $RELEASE_TAG" --notes-file notes.md sbom.spdx.json
+          gh release create "$TAG" --target "$VERSION_COMMIT" --title "$TAG" --latest="$LATEST" \
+            --notes "$(cat notes.md)" --generate-notes sbom.spdx.json image.txt
+
+      - name: Move latest
+        # A registry-side copy of the attested manifest (skopeo, preinstalled on the runner): the same bytes, so the
+        # same digest; --preserve-digests refuses anything else.
+        if: env.PUBLISH == 'true' && needs.plan.outputs.latest == 'true'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          skopeo copy --preserve-digests "docker://$IMAGE@$DIGEST" "docker://$IMAGE:latest"
+          latest=$(skopeo inspect --format '{{.Digest}}' "docker://$IMAGE:latest")
+          [ "$latest" = "$DIGEST" ] || { echo "::error::latest is $latest, not $DIGEST"; exit 1; }
