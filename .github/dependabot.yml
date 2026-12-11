@@ -1,0 +1,14 @@
+# Keeps the SHA-pinned GitHub Actions current (the version comment beside each pin is updated with it). The scanner
+# images (digest-pinned in the workflows' env) and the build pins (build.sh: bases, uv, CPython) are updated by hand.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # A new release waits a week before Dependabot proposes it, so a compromised release has time to be caught.
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]

@@ -1,0 +1,234 @@
+# Release: build the image on GitHub's runners with the same build.sh as on any host, scan it, publish it to
+# ghcr.io/<owner>/basalt, attest it (SLSA build provenance and an SPDX SBOM; Sigstore-signed, in the public-good
+# Rekor transparency log for a public repository, stored beside the image) and create a GitHub release.
+#
+#   push a tag v*        full release: image tags <tag>, v<basalt version>-<basalt commit> and latest
+#   workflow_dispatch    dry run: build, scan and SBOM only; nothing is pushed, attested or released
+#
+# The Basalt commit comes from basalt.ref. Verify a published image with
+#   gh attestation verify oci://ghcr.io/<owner>/basalt@<digest> --owner <owner>
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions: {}
+
+# One release at a time: two tags pushed together would otherwise race for :latest.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  # Fully qualified bases (podman pulls them; a short name would need short-name resolution on the runner).
+  CUDA_IMAGE: docker.io/nvidia/cuda:13.1.2-devel-ubuntu24.04
+  DEBIAN_IMAGE: docker.io/library/debian:trixie-slim
+  # Scanner images, pinned by digest (the tag is for people).
+  TRIVY_IMAGE: ghcr.io/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+  SYFT_IMAGE: docker.io/anchore/syft:v1.57.2@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a
+  # A tag push publishes; a manual run is a dry run.
+  PUBLISH: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  release:
+    name: Build, scan, publish and attest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    permissions:
+      contents: write          # the GitHub release
+      packages: write          # push to ghcr.io
+      id-token: write          # sign the attestations (Sigstore)
+      attestations: write      # store the attestations
+      security-events: write   # upload the image scan
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read the pinned Basalt commit, check the tag
+        id: pin
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          repo=$(sed -n 's/^repo=//p' basalt.ref)
+          commit=$(sed -n 's/^commit=//p' basalt.ref)
+          [[ $repo =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "::error file=basalt.ref::repo must be owner/name"; exit 1; }
+          [[ $commit =~ ^[0-9a-f]{40}$ ]] || { echo "::error file=basalt.ref::commit must be a full 40-character SHA"; exit 1; }
+          # The release tag becomes an image tag: check it now, not after the compile.
+          if [ "$PUBLISH" = true ] && ! [[ $REF_NAME =~ ^v[A-Za-z0-9._-]{0,127}$ ]]; then
+            echo "::error::tag $REF_NAME is not a valid image tag (v followed by letters, digits, '.', '_', '-')"; exit 1
+          fi
+          {
+            echo "repo=$repo"
+            echo "commit=$commit"
+            echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/basalt"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check out Basalt at that commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ steps.pin.outputs.repo }}
+          ref: ${{ steps.pin.outputs.commit }}
+          path: basalt-src
+          persist-credentials: false
+
+      - name: Make room for the build
+        # The CUDA devel base and the compile need tens of GB: drop preinstalled toolchains the build does not use
+        # and keep podman's storage on the larger of / and /mnt.
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
+          docker system prune -af > /dev/null
+          root_free=$(df --output=avail -k / | tail -1); mnt_free=$(df --output=avail -k /mnt 2>/dev/null | tail -1 || echo 0)
+          if [ "${mnt_free:-0}" -gt "$root_free" ]; then store=/mnt/containers; else store=$HOME/containers; fi
+          sudo mkdir -p "$store" && sudo chown "$(id -u):$(id -g)" "$store"
+          mkdir -p ~/.config/containers
+          printf '[storage]\ndriver = "overlay"\ngraphroot = "%s/storage"\n' "$store" > ~/.config/containers/storage.conf
+          echo "SCRATCH=$store" >> "$GITHUB_ENV"
+          podman info --format 'podman {{.Version.Version}}, storage {{.Store.GraphRoot}} ({{.Store.GraphDriverName}})'
+          df -h / /mnt || true
+
+      - name: Build with build.sh
+        env:
+          BASALT_SRC: ${{ github.workspace }}/basalt-src
+          IMAGE: ${{ steps.pin.outputs.image }}
+          IMAGE_SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          PULL: newer
+          BUILD_JOBS: "4"
+        run: ./build.sh
+
+      - name: Image facts and archive
+        id: facts
+        env:
+          IMAGE: ${{ steps.pin.outputs.image }}
+        run: |
+          version=$(podman image inspect "$IMAGE:latest" --format '{{index .Labels "org.opencontainers.image.version"}}')
+          revision=$(podman image inspect "$IMAGE:latest" --format '{{index .Labels "org.opencontainers.image.revision"}}')
+          echo "build_tag=$version-$revision" >> "$GITHUB_OUTPUT"
+          # The bases are tags: record the digests this build used.
+          {
+            echo "cuda_base=$(podman image inspect "$CUDA_IMAGE" --format '{{.Digest}}')"
+            echo "debian_base=$(podman image inspect "$DEBIAN_IMAGE" --format '{{.Digest}}')"
+          } >> "$GITHUB_OUTPUT"
+          podman save --format docker-archive -o "$SCRATCH/image.tar" "$IMAGE:latest"
+          ls -l "$SCRATCH/image.tar"
+
+      - name: Trivy (image vulnerabilities)
+        # One scan (one vulnerability database download), converted to SARIF for code scanning and a table for the
+        # job summary.
+        run: |
+          docker run --rm -v "$SCRATCH:/scan" "$TRIVY_IMAGE" image --input /scan/image.tar --scanners vuln \
+            --format json --output /scan/trivy-image.json
+          docker run --rm -v "$SCRATCH:/scan" "$TRIVY_IMAGE" convert --format sarif \
+            --output /scan/trivy-image.sarif /scan/trivy-image.json
+          docker run --rm -v "$SCRATCH:/scan" "$TRIVY_IMAGE" convert --format table --severity HIGH,CRITICAL \
+            --output /scan/trivy-image.txt /scan/trivy-image.json
+          cp "$SCRATCH/trivy-image.sarif" .
+          { echo '### Trivy: HIGH and CRITICAL'; echo '```'; cat "$SCRATCH/trivy-image.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: SBOM (Syft, SPDX JSON)
+        run: |
+          docker run --rm -v "$SCRATCH:/scan" "$SYFT_IMAGE" docker-archive:/scan/image.tar -o spdx-json=/scan/sbom.spdx.json
+          cp "$SCRATCH/sbom.spdx.json" sbom.spdx.json
+          size=$(stat -c %s sbom.spdx.json); echo "SBOM: $size bytes"
+          # actions/attest takes an SBOM of at most 16 MB.
+          [ "$size" -le 16000000 ] || { echo "::error::SBOM is $size bytes, over the 16 MB attestation limit"; exit 1; }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-and-scan
+          path: |
+            sbom.spdx.json
+            trivy-image.sarif
+
+      # Publishing: push the build tag only, attest it, and move the release tag and :latest only after both
+      # attestations succeeded, so a failure never leaves an unattested :latest behind.
+      - name: Push the build tag to ghcr.io
+        id: push
+        if: env.PUBLISH == 'true'
+        env:
+          IMAGE: ${{ steps.pin.outputs.image }}
+          BUILD_TAG: ${{ steps.facts.outputs.build_tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          # actions/attest pushes the attestations with the credentials in ~/.docker/config.json only.
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          podman tag "$IMAGE:latest" "$IMAGE:$BUILD_TAG"
+          podman push --digestfile digest "$IMAGE:$BUILD_TAG"
+          echo "digest=$(cat digest)" >> "$GITHUB_OUTPUT"
+
+      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        if: env.PUBLISH == 'true'
+        with:
+          sarif_file: trivy-image.sarif
+          category: release-image
+
+      - name: Attest build provenance
+        if: env.PUBLISH == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.pin.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest SBOM
+        if: env.PUBLISH == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.pin.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          sbom-path: sbom.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Push the release tag and latest
+        if: env.PUBLISH == 'true'
+        env:
+          IMAGE: ${{ steps.pin.outputs.image }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          podman tag "$IMAGE:latest" "$IMAGE:$RELEASE_TAG"
+          for t in "$RELEASE_TAG" latest; do
+            podman push --digestfile "digest-$t" "$IMAGE:$t"
+            [ "$(cat "digest-$t")" = "$DIGEST" ] || { echo "::error::$t was pushed as $(cat "digest-$t"), not $DIGEST"; exit 1; }
+          done
+
+      - name: GitHub release
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          IMAGE: ${{ steps.pin.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          BUILD_TAG: ${{ steps.facts.outputs.build_tag }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          BASALT_REPO: ${{ steps.pin.outputs.repo }}
+          BASALT_COMMIT: ${{ steps.pin.outputs.commit }}
+          CUDA_BASE: ${{ steps.facts.outputs.cuda_base }}
+          DEBIAN_BASE: ${{ steps.facts.outputs.debian_base }}
+        run: |
+          cat > notes.md <<EOF
+          Basalt ${BUILD_TAG%%-*} from [${BASALT_REPO}@${BASALT_COMMIT:0:9}](https://github.com/${BASALT_REPO}/commit/${BASALT_COMMIT}), built on GitHub's runners by this release's workflow.
+
+          | | |
+          | --- | --- |
+          | Image | \`${IMAGE}@${DIGEST}\` |
+          | Tags | \`${RELEASE_TAG}\`, \`${BUILD_TAG}\`, \`latest\` |
+          | Attestations | SLSA build provenance and an SPDX SBOM (\`sbom.spdx.json\`, also attached) |
+          | Bases | builder \`${CUDA_IMAGE}@${CUDA_BASE}\`, runtime \`${DEBIAN_IMAGE}@${DEBIAN_BASE}\` |
+
+          Verify, pull and run (in a checkout of this release's tag):
+
+          \`\`\`sh
+          gh attestation verify oci://${IMAGE}@${DIGEST} --owner ${GITHUB_REPOSITORY_OWNER}
+          podman pull ${IMAGE}@${DIGEST}
+          ./install.sh --image ${IMAGE}@${DIGEST} --now
+          \`\`\`
+
+          The units then run exactly this digest; \`install.sh\` takes \`--api-key-file\` and its other options as usual.
+          EOF
+          gh release create "$RELEASE_TAG" --verify-tag --title "basalt-podman $RELEASE_TAG" --notes-file notes.md sbom.spdx.json

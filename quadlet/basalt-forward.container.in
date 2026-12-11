@@ -10,6 +10,7 @@ StartLimitIntervalSec=0
 [Container]
 ContainerName=basalt-forward
 Image=@IMAGE@
+Pull=never
 Entrypoint=socat
 # The fixed address, not the name: no lookup can fall through to the outer network's resolver. -t 600 keeps a
 # streamed reply going after a client half-closes; max-children bounds the forks.

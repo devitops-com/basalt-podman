@@ -1,0 +1,5 @@
+# Trivy misconfiguration checks that do not apply (the code-scan workflow passes --ignorefile .trivyignore).
+
+# Add HEALTHCHECK instruction: the Quadlet unit defines the health check (startup readiness and liveness, with
+# Notify=healthy and HealthOnFailure=kill); podman builds OCI images, whose format has no HEALTHCHECK field.
+DS-0026
