@@ -7,7 +7,12 @@ Runs the [Basalt](https://github.com/jesdga95/basalt) LLM server in rootless Pod
   builder ships, CPython 3.14 from the pinned uv release with the server's venv, the expert profiles and draft vocabularies.
   No models, no config, and nothing from the build host: the commit and the pinned versions are the whole input.
 - **Models** mounted read-only at `/models` (default host folder `/var/cache/devai/basalt`): the `.basalt` pack and
-  `basalt_config.json`. Nothing in the container can download a model or change the config.
+  `basalt_config.json`. Nothing in the container can download a model or change the config. Basalt supports
+  Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.6-35B-A3B, Hy4-flash, Inkling 2 Mini,
+  ERNIE-5.5-Flash, Gemma 4 and GLM-5.3-Flash — each with its own pack, download link and support details in
+  [Basalt's models docs](https://github.com/jesdga95/basalt/blob/main/docs/models/index.md). The image compiles the
+  engine for the architectures `BASALT_MODELS` names (default `qwen4exp`, shared by Qwen4-35B-A3B and
+  Qwen3.8-Flash-Next); serving a different one means building with its architecture id.
 - **Cache** `~/.cache/basalt` mounted read-write: the engine log (`<model id>/engine.log`), the conversation disk cache
   (`<model id>/conversations`) and the token totals (`basalt_config.totals.json`).
 - **Network** the `basalt` container is on an internal network (`basalt-internal`, 10.89.5.0/24) at the fixed address
@@ -31,8 +36,10 @@ The build host and the run host are usually the same machine.
   largest single download — and `debian:trixie-slim`), then the pinned uv release, its CPython and the venv's PyPI
   packages. Later builds are offline unless a pin changes. With the default `PULL=never` both bases must already be
   local — the script says so and exits; `PULL=newer` pulls as needed.
-- GPU: none. The engine is compiled for sm_120 (Blackwell) with no device present, and nothing runs CUDA during the
-  build.
+- GPU: the build itself needs none — the engine compiles for sm_120 (Blackwell) with no device present, and nothing
+  runs CUDA during it. But build and run host are usually one machine, which does need the GPU the **Run host**
+  requirements below describe. Only a dedicated build machine (building elsewhere, then transferring the image)
+  gets away without one.
 - RAM: the compile is the hungry part — Ninja defaults to one nvcc job per CPU thread. Where the builder gets
   OOM-killed, lower the parallelism: `BUILD_JOBS=<n> ./build.sh`.
 - Disk: the first build needs transiently a multiple of the final image's size — the CUDA builder base (the largest
@@ -45,8 +52,14 @@ The build host and the run host are usually the same machine.
 
 - Rootless `podman` with Quadlet unit support, a systemd user instance, and linger on so the services start at boot
   (`loginctl enable-linger $USER`; `install.sh` checks and says so).
+- An NVIDIA Blackwell GPU — Basalt runs on Blackwell only. This image's path is a discrete sm_120 card on
+  Linux x86-64 (the host CPU needs AVX2). Basalt also serves from the integrated sm_121 Blackwell of a DGX Spark or
+  RTX Spark (Arm64), and several models run across multiple cards with MoE experts spilling into system RAM;
+  [platforms](https://github.com/jesdga95/basalt/blob/main/docs/platforms.md) and
+  [GPUs](https://github.com/jesdga95/basalt/blob/main/docs/configuration/gpus.md) say what each supports. The
+  default build targets sm_120.
 - NVIDIA driver of the R580 branch or newer (CUDA 13.x) and the CDI configured: `nvidia-ctk cdi generate`, after
-  which `nvidia-ctk cdi list` shows `nvidia.com/gpu=all`. The default build targets sm_120, a Blackwell-class card.
+  which `nvidia-ctk cdi list` shows `nvidia.com/gpu=all`.
 - The final image plus the model folder — serving RAM/VRAM is a property of the model and its
   `basalt_config.json`, not of this repo.
 
