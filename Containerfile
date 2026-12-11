@@ -200,6 +200,9 @@ ARG BASALT_COMMIT=unknown
 ARG IMAGE_VERSION=unknown
 ARG IMAGE_REVISION=unknown
 ARG IMAGE_SOURCE=https://github.com/devitops-com/basalt-podman
+# podman's layer cache keys a LABEL step on its text, not on the argument values in it (a RUN step keys on them):
+# this no-op RUN makes new values rebuild the labels instead of reusing a cached step with the old ones.
+RUN : "${BASALT_VERSION} ${BASALT_COMMIT} ${IMAGE_VERSION} ${IMAGE_REVISION} ${IMAGE_SOURCE}"
 LABEL org.opencontainers.image.title="basalt" \
       org.opencontainers.image.description="Basalt LLM inference server for NVIDIA Blackwell" \
       org.opencontainers.image.version="${IMAGE_VERSION}" \
