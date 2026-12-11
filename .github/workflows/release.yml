@@ -28,6 +28,8 @@ env:
   # Scanner images, pinned by digest (the tag is for people).
   TRIVY_IMAGE: ghcr.io/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
   SYFT_IMAGE: docker.io/anchore/syft:v1.57.2@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a
+  # Parallel nvcc jobs in the compile: the standard runner has 4 CPUs and 16 GB; lower it if a compile is OOM-killed.
+  BUILD_JOBS: "4"
   # A tag push publishes; a manual run is a dry run.
   PUBLISH: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
 
@@ -76,8 +78,11 @@ jobs:
 
       - name: Make room for the build
         # The CUDA devel base and the compile need tens of GB: drop preinstalled toolchains the build does not use
-        # and keep podman's storage on the larger of / and /mnt.
+        # and keep podman's storage on the larger of / and /mnt. First record the runner's CPUs and memory: the
+        # compile runs BUILD_JOBS parallel nvcc jobs, and an OOM-killed compile is diagnosed from these lines.
         run: |
+          echo "runner: $(nproc) CPUs ($(lscpu | sed -n 's/^Model name: *//p')), BUILD_JOBS=$BUILD_JOBS"
+          free -h
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
           docker system prune -af > /dev/null
           root_free=$(df --output=avail -k / | tail -1); mnt_free=$(df --output=avail -k /mnt 2>/dev/null | tail -1 || echo 0)
@@ -95,7 +100,6 @@ jobs:
           IMAGE: ${{ steps.pin.outputs.image }}
           IMAGE_SOURCE: ${{ github.server_url }}/${{ github.repository }}
           PULL: newer
-          BUILD_JOBS: "4"
         run: ./build.sh
 
       - name: Image facts and archive
