@@ -1,0 +1,8 @@
+# The server's network: internal, so the basalt container has no route out (no downloads, no outbound calls).
+# A fixed subnet, so basalt has a fixed address (10.89.5.10) that the forwarder connects to without a name lookup
+# (a lookup could fall through to the outer network's resolver and the LAN).
+[Network]
+NetworkName=basalt-internal
+Internal=true
+Subnet=10.89.5.0/24
+Gateway=10.89.5.1
