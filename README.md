@@ -222,10 +222,10 @@ names both versions, and there are two kinds:
 
 | | gh-vX.Y.Z_basalt-vA.B.C | rel-vX.Y.Z_basalt-&lt;commit&gt;[-N] |
 | --- | --- | --- |
-| Basalt | an official release, its `basalt-vA.B.C-linux-x64.tar.gz` unchanged (checked against the sha256 GitHub records for it) | a commit on Basalt's main (8 hex digits), compiled here from the checkout |
+| Basalt | an official release, its `basalt-vA.B.C-linux-x64.tar.gz` unchanged (checked against the sha256 GitHub records for it) | the HEAD of the Basalt checkout (`~/git/basalt`, a clone of a Basalt fork), on its origin's main on GitHub (8 hex digits), compiled here |
 | CUDA, Python | Basalt's release build's (13.0.2 and 3.12 at v0.7.3), read from Basalt's release workflow | 13.1.2 and 3.14.10 (this project's) |
 | Python packages | Basalt's exact pins (`requirements.txt`) | each package Basalt lists, at its newest release at build time |
-| Built | on GitHub's runners, by the release workflow | here, by `build.sh` |
+| Built | on GitHub's runners, by the release workflow | here, by `build.sh`; Basalt's server tests run in the image before anything is published |
 | Published | `ghcr.io/<owner>/basalt:<tag>` and `latest` (the newest version around Basalt's newest release), SLSA build provenance and SPDX SBOM attestations, a GitHub release ("Latest") with the SBOM, the digest (`image.txt`) and the fixable findings, the git tag | `ghcr.io/<owner>/basalt:<tag>` (not attested, `latest` untouched), a GitHub pre-release with the SBOM, the digest and the fixable findings (scanned here), the git tag |
 | Started | daily (05:41 UTC) for each new Basalt release, by itself; `./release.sh publish` for a new vX.Y.Z | `./release.sh local`; again with the same commits for new security fixes: rebuild `-2`, `-3`, … |
 | For | the official Basalt release, as Basalt built it | keeping up with Basalt's main and with security fixes |
@@ -270,8 +270,11 @@ fixes that came out since, it gets the next rebuild number: `rel-v0.1.0_basalt-6
 
 `publish` and `local` tag a new vX.Y.Z on main's HEAD (main clean, not behind `origin/main`, the version newer than
 every one so far) and push main with the tags; an existing vX.Y.Z is released as tagged (`local` then needs HEAD to be
-that commit, since it builds this checkout). `local` also needs the Basalt checkout clean and its HEAD on Basalt's
-main on GitHub (GitHub serves fork and pull request commits under the upstream name too), and gh's `write:packages`
+that commit, since it builds this checkout). `local` builds the Basalt checkout as it is (`~/git/basalt`, a clone of a Basalt fork; `BASALT_SRC` names another):
+clean, and its HEAD pushed to the main of its origin on GitHub (GitHub serves other forks' and pull requests' commits
+under a repository's name too: the comparison with its main rules those out). Pull the fork's main from Basalt's first to
+release Basalt's newest commits. It runs Basalt's server tests in the built image against that checkout, without
+network (about 12 minutes), and publishes nothing unless they pass. It also needs gh's `write:packages`
 scope (`gh auth refresh -s write:packages`) to push the image. Each shows what it will do and asks first; `publish`
 follows the run to the end (Ctrl-C stops following, not the run). `install` verifies both attestations of the
 release's digest with `gh attestation verify`, pulls that digest and runs the release's own

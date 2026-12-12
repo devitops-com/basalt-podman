@@ -11,7 +11,8 @@
 #       release by itself.
 #   ./release.sh local vX.Y.Z [--yes]
 #       rel-vX.Y.Z_basalt-<commit>, compiled here by build.sh from the Basalt checkout's HEAD ($BASALT_SRC, default
-#       ~/git/basalt; clean, and on Basalt's main on GitHub), with Debian's newest fixes and each Python package Basalt
+#       ~/git/basalt: a clone of a Basalt fork; clean, and pushed to the main of its origin on GitHub), tested (Basalt's
+#       server tests in the image: a failure stops the release), with Debian's newest fixes and each Python package Basalt
 #       lists at its newest release as of now (a fresh refresh, whatever the day's cache holds); pushed to
 #       ghcr.io/<owner>/basalt (not attested, :latest untouched), tagged in git (vX.Y.Z too when
 #       new) with the tags pushed, and the local units switched to it. A new vX.Y.Z is tagged on main's HEAD; an
@@ -246,10 +247,16 @@ command -v podman > /dev/null || die "local needs podman"
 src=${BASALT_SRC:-$HOME/git/basalt}
 basalt_commit=$(git -C "$src" rev-parse HEAD) || die "$src is not a git checkout (BASALT_SRC)"
 [ -z "$(git -C "$src" status --porcelain --untracked-files=no)" ] || die "$src has uncommitted changes: a release builds a clean commit"
-# GitHub also serves fork and pull request commits under the upstream name: the commit must be on Basalt's main.
-on_main=$(gh api "repos/$basalt_repo/compare/main...$basalt_commit" --jq .status 2> /dev/null) \
-    || die "Basalt ${basalt_commit:0:10} is not on GitHub ($basalt_repo)"
-[[ $on_main == identical || $on_main == behind ]] || die "Basalt ${basalt_commit:0:10} is not on $basalt_repo's main ($on_main)"
+# The source repository is the checkout's own origin on GitHub (a fork of Basalt, or Basalt itself), and the commit
+# must be on its main there: pushed, so the image's source can be looked up. (GitHub also serves the commits of other
+# forks and pull requests under a repository's name; the comparison with its main rules those out.)
+origin_url=$(git -C "$src" remote get-url origin 2> /dev/null) || die "$src has no origin remote"
+src_repo=$(sed -nE 's#^(git@github\.com:|ssh://git@github\.com/|https://github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/?$#\2#p' <<< "$origin_url")
+src_repo=${src_repo%.git}
+[ -n "$src_repo" ] || die "$src's origin ($origin_url) is not a GitHub repository"
+on_main=$(gh api "repos/$src_repo/compare/main...$basalt_commit" --jq .status 2> /dev/null) \
+    || die "Basalt ${basalt_commit:0:10} is not on GitHub ($src_repo): push it to its main first"
+[[ $on_main == identical || $on_main == behind ]] || die "Basalt ${basalt_commit:0:10} is not on $src_repo's main ($on_main): push it there first"
 basalt_subject=$(git -C "$src" log --format=%s -1)
 packaging_version
 if [ -z "$version_new" ]; then
@@ -273,21 +280,33 @@ echo "  version  $version$([ -n "$version_new" ] && echo ", new: tagged on main'
 if [ -n "$version_new" ] && [ "$(git rev-list --count origin/main..main)" -gt 0 ]; then
     echo "           main is pushed with the tags ($(git rev-list --count origin/main..main) commit(s))"
 fi
-echo "  Basalt   ${basalt_commit:0:10} \"$basalt_subject\" (on $basalt_repo's main), compiled here (CUDA 13.1.2, Python 3.14.10)"
+echo "  Basalt   ${basalt_commit:0:10} \"$basalt_subject\" ($src_repo's main, checked out in $src),"
+echo "           compiled here (CUDA 13.1.2, Python 3.14.10)"
 [[ $tag =~ -[0-9]+$ ]] && echo "  rebuild  ${tag##*-} of these two commits: Debian's and the Python packages' newest releases as of now"
-echo "  then     scan it and write its SBOM, push $image_remote:$tag (not attested, :latest untouched), push the git"
-echo "           tag(s), create the GitHub pre-release $tag, switch the units here"
+echo "  then     run Basalt's server tests in the image (about 12 minutes; a failure stops the release), scan it and"
+echo "           write its SBOM, push $image_remote:$tag (not attested, :latest untouched), push the git tag(s),"
+echo "           create the GitHub pre-release $tag, switch the units here"
 confirm "go ahead?"
 
 # A release takes Debian's fixes and the newest Python packages as of now, not as of the day's first build.
 VERSION=$tag IMAGE_SOURCE="https://github.com/$gh_repo" REFRESH="release-$(date -u +%Y%m%dT%H%M%SZ)" ./build.sh
+
+# Basalt's server tests in the image just built — its Python and packages — against the very checkout it was built
+# from, without network: nothing is published unless they pass.
+scan_dir=$(mktemp -d)
+echo "testing: Basalt's server tests in the image (about 12 minutes)"
+podman run --rm --network none --userns=keep-id -v "$src:/src:ro" -w /src -e PYTHONDONTWRITEBYTECODE=1 \
+    --entrypoint /opt/basalt/.venv/bin/python "localhost/basalt:$tag" -m unittest discover -s serve/tests -t . \
+    > "$scan_dir/tests.txt" 2>&1 \
+    || { tail -30 "$scan_dir/tests.txt" >&2; die "Basalt's server tests fail in the image: nothing published"; }
+tests=$(grep -E '^Ran |^OK' "$scan_dir/tests.txt" | paste -sd ' ')
+echo "tested: $tests"
 
 # Scan it and write its SBOM before anything is published, with the release workflow's pinned tool images.
 tool_image() { sed -n "s/^  $1: //p" .github/workflows/release.yml; }
 trivy_image=$(tool_image TRIVY_IMAGE)
 syft_image=$(tool_image SYFT_IMAGE)
 [[ $trivy_image == *@sha256:* && $syft_image == *@sha256:* ]] || die "cannot read the pinned Trivy and Syft images from release.yml"
-scan_dir=$(mktemp -d)
 podman save -q --format docker-archive -o "$scan_dir/image.tar" "localhost/basalt:$tag" \
     || die "cannot save the image for the scan: nothing published"
 podman run --rm -v "$scan_dir:/scan:Z" "$trivy_image" image --input /scan/image.tar --scanners vuln --quiet \
@@ -316,7 +335,7 @@ push_tags "${tags[@]}" || { git tag -d "${tags[@]}" > /dev/null; exit 1; }
 # The GitHub pre-release: what it is, the image by digest, the SBOM, the fixable findings at release time.
 packages=$(podman run --rm --entrypoint cat "localhost/basalt:$tag" /opt/basalt/.venv/requirements.installed.txt | paste -sd ' ')
 {
-    echo "Basalt main at [${basalt_commit:0:10}](https://github.com/$basalt_repo/commit/$basalt_commit) (\"$basalt_subject\"),"
+    echo "Basalt at [${basalt_commit:0:10}](https://github.com/$src_repo/commit/$basalt_commit) (\"$basalt_subject\"), the main of $src_repo,"
     echo "compiled on a local build host by \`./release.sh local\` — **not built on GitHub and not attested** — and packaged by"
     echo "[$version](https://github.com/$gh_repo/tree/$version) with CUDA 13.1.2, Python 3.14.10 and, instead of Basalt's pins,"
     echo "the newest release of each Python package Basalt lists as of $(date -u +%F): $packages."
@@ -325,6 +344,7 @@ packages=$(podman run --rm --entrypoint cat "localhost/basalt:$tag" /opt/basalt/
     echo "| --- | --- |"
     echo "| Image | \`$image_remote:$tag\` = \`$image_remote@$digest\` (also in \`image.txt\`) |"
     echo "| SBOM | \`sbom.spdx.json\` (Syft, attached) |"
+    echo "| Tests | Basalt's server tests in this image: $tests |"
     echo
     echo "### Security at release time"
     echo
