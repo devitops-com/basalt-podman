@@ -23,25 +23,29 @@
 #                   small-RAM machine whose compile gets OOM-killed)
 #   CUDA_IMAGE      the builder base and the CUDA libraries' source (default docker.io/nvidia/cuda:13.1.2-devel-ubuntu24.04;
 #                   a release build names Basalt's runtime image, e.g. docker.io/nvidia/cuda:13.0.2-runtime-ubuntu24.04)
-#   DEBIAN_IMAGE    the runtime base (default docker.io/library/debian:trixie-slim)
+#   DEBIAN_IMAGE    the base of the build stages for Python and the runtime's files (default docker.io/library/debian:trixie-slim)
+#   DISTROLESS_IMAGE  the runtime base: no shell, no package manager (default gcr.io/distroless/cc-debian13:latest)
 #   UV_VERSION      the uv release that builds the server's venv (default 0.13.13)
 #   PYTHON          the CPython version uv installs for the venv (default 3.14.10: this project's choice for local
 #                   builds; a release build names Basalt's, e.g. 3.12)
 #   IMAGE           the image name (default localhost/basalt; install.sh --image then names a build of another name)
 #   VERSION         the image tag and version label (default: `git describe` of this repository, as above)
-#   REFRESH         re-runs the runtime stage's apt-get update and upgrade, and a source build's resolution of the
-#                   newest Python packages, when it changes (default: the UTC date, so the first build of a day takes
-#                   Debian's newest fixes and the newest packages; any new value forces a refresh)
+#   REFRESH         re-resolves a source build's newest Python packages when it changes (default: the UTC date, so the
+#                   first build of a day takes PyPI's newest releases; any new value forces it). The runtime's own
+#                   packages come with the distroless base: PULL=newer takes its newest build
 #   PULL            podman build --pull policy for the bases (default never; newer takes their updates, the CUDA
-#                   image included — the runtime's packages are upgraded daily either way, see REFRESH)
+#                   image and the distroless runtime included: that is how the runtime's fixes arrive)
 #   IMAGE_SOURCE    the image's org.opencontainers.image.source label (default: the Containerfile's, this repository);
 #                   the release workflow passes the building repository, so a fork labels its own image
 #   FORCE=1         build even with uncommitted changes in the checkout — the image still holds HEAD only
+#   TARGET          runtime (default: the image) or test (the image plus Basalt's test tools, tagged <image>-test:<tag>
+#                   only; release.sh builds it to run Basalt's server tests in the image it releases)
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 image=${IMAGE:-localhost/basalt}
 debian_image=${DEBIAN_IMAGE:-docker.io/library/debian:trixie-slim}
+distroless_image=${DISTROLESS_IMAGE:-gcr.io/distroless/cc-debian13:latest}
 die() { echo "build.sh: $*" >&2; exit 1; }
 
 # The tag first: a bad VERSION fails before anything is staged.
@@ -102,11 +106,12 @@ build.sh: none of them: commit or stash, or FORCE=1 to build from HEAD anyway"
     pins=newest                                              # each package's newest release (another Python anyway)
 fi
 install -m 0755 "$here/basalt-health.py" "$ctx/basalt-health"
+cp "$here/image-check.py" "$ctx/image-check.py"
 cp "$here/Containerfile" "$ctx/Containerfile"
 
 # With --pull=never both bases must already be local; say so clearly instead of letting the build fail obscurely.
 if [ "${PULL:-never}" = never ]; then
-    for base in "$cuda_image" "$debian_image"; do
+    for base in "$cuda_image" "$debian_image" "$distroless_image"; do
         podman image exists "$base" || die "base image $base missing: podman pull $base (or PULL=newer)"
     done
 fi
@@ -120,12 +125,22 @@ esac
 
 source_arg=()
 [ -z "${IMAGE_SOURCE:-}" ] || source_arg=(--build-arg "IMAGE_SOURCE=$IMAGE_SOURCE")
+target=${TARGET:-runtime}
+case $target in
+    runtime) tags=(-t "$image:$tag" -t "$image:latest") ;;
+    test)    tags=(-t "$image-test:$tag") ;;
+    *) die "TARGET must be runtime or test, not $target" ;;
+esac
+# The docker image format: the OCI format ignores the Containerfile's SHELL (bash with pipefail for every RUN).
 podman build \
+    --format docker \
+    --target "$target" \
     "${source_arg[@]}" \
     --pull="${PULL:-never}" \
     --build-arg "BASALT_FROM=$from" \
     --build-arg "CUDA_IMAGE=$cuda_image" \
     --build-arg "DEBIAN_IMAGE=$debian_image" \
+    --build-arg "DISTROLESS_IMAGE=$distroless_image" \
     --build-arg "BASALT_MODELS=${BASALT_MODELS:-qwen4exp}" \
     --build-arg "BUILD_JOBS=${BUILD_JOBS:-}" \
     --build-arg "UV_VERSION=${UV_VERSION:-0.13.13}" \
@@ -135,7 +150,11 @@ podman build \
     --build-arg "IMAGE_VERSION=$tag" --build-arg "IMAGE_REVISION=$revision" \
     --build-arg "REFRESH=${REFRESH:-$(date -u +%F)}" \
     --build-arg "PYTHON_PINS=$pins" \
-    -t "$image:$tag" -t "$image:latest" "$ctx"
+    "${tags[@]}" "$ctx"
+if [ "$target" = test ]; then
+    echo "built $image-test:$tag (the test image) from Basalt v${version} ($commit, $from build), image ID $(podman image inspect "$image-test:$tag" --format '{{.Id}}' | cut -c1-12)"
+    exit 0
+fi
 echo "built $image:$tag (and :latest) from Basalt v${version} ($commit, $from build), image ID $(podman image inspect "$image:$tag" --format '{{.Id}}' | cut -c1-12)"
 echo "switch to it with: ./install.sh --now   (it keeps the options of the last install, the API key included)"
 

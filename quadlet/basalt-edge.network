@@ -1,3 +1,0 @@
-# The forwarder's outer network, which carries the published port. The basalt container is not on it.
-[Network]
-NetworkName=basalt-edge

@@ -10,8 +10,11 @@ ContainerName=basalt
 # image: @IMAGE_NOTE@
 Image=@IMAGE@
 Pull=never
+# The internal network: no gateway, so no route out and no resolver beyond it. The published port is the only way
+# in: podman's rootless port forwarder delivers each connection into the container (Basalt sees it come from the
+# container's own address, never as a local request), and nothing in the container can open one out.
 Network=basalt-internal.network
-IP=10.89.5.10
+PublishPort=@PUBLISH@:8080
 AddDevice=nvidia.com/gpu=all
 # The host user's id inside (the image's default user is nobody), so the cache mount's files stay the user's own.
 UserNS=keep-id
@@ -28,15 +31,16 @@ Volume=@CACHE_DIR@:/home/basalt/.cache/basalt:rw
 @KEY_VOLUME@
 Exec=serve --config /models/basalt_config.json --host 0.0.0.0 --port 8080 --totals-file /home/basalt/.cache/basalt/basalt_config.totals.json @EXTRA_ARGS@
 # Startup: ready once the model is loaded (basalt-health asks /health), so the start waits for the load (at most
-# 300 checks 2 s apart, and TimeoutStartSec) and the forwarder starts after it.
-HealthStartupCmd=/usr/local/bin/basalt-health
+# 300 checks 2 s apart, and TimeoutStartSec).
+# Exec form, with two elements: podman runs a one-element array through /bin/sh, which the distroless image lacks.
+HealthStartupCmd=["/usr/local/bin/basalt-health", "--ready"]
 HealthStartupInterval=2s
 HealthStartupRetries=300
 HealthStartPeriod=600s
 Notify=healthy
 # Afterwards: liveness only (does /health answer at all), so a model unloaded on purpose is not a failure; a server
 # that stops answering for three checks is killed and systemd's restart (with back-off) takes over.
-HealthCmd=/usr/local/bin/basalt-health --live
+HealthCmd=["/usr/local/bin/basalt-health", "--live"]
 HealthInterval=30s
 HealthRetries=3
 HealthOnFailure=kill

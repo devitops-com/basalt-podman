@@ -283,23 +283,35 @@ fi
 echo "  Basalt   ${basalt_commit:0:10} \"$basalt_subject\" ($src_repo's main, checked out in $src),"
 echo "           compiled here (CUDA 13.1.2, Python 3.14.10)"
 [[ $tag =~ -[0-9]+$ ]] && echo "  rebuild  ${tag##*-} of these two commits: Debian's and the Python packages' newest releases as of now"
-echo "  then     run Basalt's server tests in the image (about 12 minutes; a failure stops the release), scan it and"
+echo "  then     run Basalt's server tests in the image (as Basalt's CI: pytest -n auto; a failure stops the release), scan it and"
 echo "           write its SBOM, push $image_remote:$tag (not attested, :latest untouched), push the git tag(s),"
 echo "           create the GitHub pre-release $tag, switch the units here"
 confirm "go ahead?"
 
-# A release takes Debian's fixes and the newest Python packages as of now, not as of the day's first build.
-VERSION=$tag IMAGE_SOURCE="https://github.com/$gh_repo" REFRESH="release-$(date -u +%Y%m%dT%H%M%SZ)" ./build.sh
+# A release takes the newest bases (the distroless runtime's fixes come only with a newer base: it cannot be upgraded in
+# place), Debian's fixes and the newest Python packages as of now, not as of the day's first build.
+refresh="release-$(date -u +%Y%m%dT%H%M%SZ)"
+VERSION=$tag IMAGE_SOURCE="https://github.com/$gh_repo" REFRESH="$refresh" PULL=newer ./build.sh
 
-# Basalt's server tests in the image just built — its Python and packages — against the very checkout it was built
-# from, without network: nothing is published unless they pass.
+# Basalt's server tests as Basalt's CI runs them (pytest with its conftest, -n auto --dist worksteal), in this image:
+# the test stage is the image just built plus pytest and pytest-xdist (the same inputs, so every layer is the image's,
+# which is checked), run against the very checkout it was built from, without network. Nothing is published unless
+# they pass; the test image is removed afterwards.
 scan_dir=$(mktemp -d)
-echo "testing: Basalt's server tests in the image (about 12 minutes)"
+VERSION=$tag IMAGE_SOURCE="https://github.com/$gh_repo" REFRESH="$refresh" PULL=never TARGET=test ./build.sh \
+    > "$scan_dir/test-build.txt" 2>&1 \
+    || { tail -20 "$scan_dir/test-build.txt" >&2; die "cannot build the test image: nothing published"; }
+release_layers=$(podman image inspect "localhost/basalt:$tag" --format '{{range .RootFS.Layers}}{{.}} {{end}}')
+test_layers=$(podman image inspect "localhost/basalt-test:$tag" --format '{{range .RootFS.Layers}}{{.}} {{end}}')
+[[ $test_layers == "$release_layers"* ]] || die "the test image is not built on the release image: nothing published"
+echo "testing: Basalt's server tests in the image (pytest -n auto, as Basalt's CI)"
 podman run --rm --network none --userns=keep-id -v "$src:/src:ro" -w /src -e PYTHONDONTWRITEBYTECODE=1 \
-    --entrypoint /opt/basalt/.venv/bin/python "localhost/basalt:$tag" -m unittest discover -s serve/tests -t . \
-    > "$scan_dir/tests.txt" 2>&1 \
-    || { tail -30 "$scan_dir/tests.txt" >&2; die "Basalt's server tests fail in the image: nothing published"; }
-tests=$(grep -E '^Ran |^OK' "$scan_dir/tests.txt" | paste -sd ' ')
+    "localhost/basalt-test:$tag" > "$scan_dir/tests.txt" 2>&1 \
+    || { tail -30 "$scan_dir/tests.txt" >&2; podman rmi "localhost/basalt-test:$tag" > /dev/null 2>&1 || true
+         die "Basalt's server tests fail in the image: nothing published"; }
+podman rmi "localhost/basalt-test:$tag" > /dev/null 2>&1 || true
+tests=$(grep -E '^[0-9]+ passed' "$scan_dir/tests.txt" | tail -1)
+[ -n "$tests" ] || { tail -10 "$scan_dir/tests.txt" >&2; die "cannot read the test result: nothing published"; }
 echo "tested: $tests"
 
 # Scan it and write its SBOM before anything is published, with the release workflow's pinned tool images.

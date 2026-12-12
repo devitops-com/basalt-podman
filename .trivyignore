@@ -1,5 +1,11 @@
 # Trivy misconfiguration checks that do not apply (the code-scan workflow passes --ignorefile .trivyignore).
 
-# Add HEALTHCHECK instruction: the Quadlet unit defines the health check (startup readiness and liveness, with
-# Notify=healthy and HealthOnFailure=kill); podman builds OCI images, whose format has no HEALTHCHECK field.
+# Add HEALTHCHECK instruction: the Quadlet unit defines the health checks (startup readiness and liveness, with
+# Notify=healthy and HealthOnFailure=kill, in the exec form the distroless image needs); the image leaves them to it.
 DS-0026
+
+# DS-0001 (a FROM with the "latest" tag): the runtime base is gcr.io/distroless/cc-debian13:latest on purpose.
+# Distroless publishes no version tags (latest, nonroot, debug and commit hashes only), and its fixes arrive only with a
+# newer build of that tag, which PULL=newer takes; each gh- release records the digest it used in its notes. The
+# other bases name versions (CUDA 13.1.2, Debian trixie).
+DS-0001

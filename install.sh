@@ -91,20 +91,22 @@ dest=$HOME/.config/containers/systemd
 mkdir -p "$dest"
 esc() { printf '%s' "$1" | sed -e 's/[\\|&]/\\&/g'; }
 tmp_server=$(mktemp "$dest/.basalt.container.XXXXXX")
-tmp_forward=$(mktemp "$dest/.basalt-forward.container.XXXXXX")
-trap 'rm -f "$tmp_server" "$tmp_forward"' EXIT
+trap 'rm -f "$tmp_server"' EXIT
 sed -e "s|@IMAGE@|$image_id|" -e "s|@IMAGE_NOTE@|$(esc "$image_ref = ${image_tags% }")|" \
     -e "s|@UID@|$(id -u)|" -e "s|@GID@|$(id -g)|" \
     -e "s|@MODEL_DIR@|$(esc "$model_dir")|" -e "s|@CACHE_DIR@|$(esc "$cache_dir")|" \
     -e "s|@KEY_VOLUME@|$(esc "$key_volume")|" -e "s|@EXTRA_ARGS@|$(esc "${extra# }")|" \
+    -e "s|@PUBLISH@|$(esc "$publish")|g" \
     "$here/quadlet/basalt.container.in" > "$tmp_server"
-sed -e "s|@IMAGE@|$image_id|" -e "s|@PUBLISH@|$(esc "$publish")|g" \
-    "$here/quadlet/basalt-forward.container.in" > "$tmp_forward"
-! grep -q '@[A-Z_]*@' "$tmp_server" "$tmp_forward" || die "unfilled placeholder in a unit"
-chmod 0644 "$tmp_server" "$tmp_forward"
+! grep -q '@[A-Z_]*@' "$tmp_server" || die "unfilled placeholder in the unit"
+chmod 0644 "$tmp_server"
 mv "$tmp_server" "$dest/basalt.container"
-mv "$tmp_forward" "$dest/basalt-forward.container"
-cp "$here/quadlet/basalt-internal.network" "$here/quadlet/basalt-edge.network" "$dest/"
+cp "$here/quadlet/basalt-internal.network" "$dest/"
+# basalt publishes its port itself now: an older install's forwarder container and edge network go. A forwarder
+# still running keeps serving (its unit file gone) until --now stops it.
+old_forwarder=''
+[ ! -e "$dest/basalt-forward.container" ] || old_forwarder=1
+rm -f "$dest/basalt-forward.container" "$dest/basalt-edge.network"
 
 # Save the options for the next run.
 mkdir -p "$(dirname "$conf")"
@@ -126,24 +128,28 @@ internal_ok() {
     [ "$(podman network inspect basalt-internal --format '{{.Internal}}' 2>/dev/null)" = true ] \
         && podman network inspect basalt-internal --format '{{range .Subnets}}{{.Subnet}} {{end}}' | grep -q '10.89.5.0/24'
 }
+if [ -n "$old_forwarder" ] && [ "$now" != 1 ]; then
+    echo "install.sh: note: the old basalt-forward container still serves the API until ./install.sh --now," \
+         "which stops it and has basalt publish $publish itself" >&2
+fi
 if [ "$now" = 1 ]; then
-    systemctl --user stop basalt-forward.service basalt.service 2>/dev/null || true
+    systemctl --user stop basalt-forward.service basalt.service 2>/dev/null || true   # basalt-forward: older installs
     # The networks are created once and kept; recreate them so a changed .network file (subnet, internal) applies.
     # Their Quadlet units stay "active" after creating them, so stop those too, or systemd would not create them again.
     systemctl --user stop basalt-internal-network.service basalt-edge-network.service 2>/dev/null || true
     for net in basalt-internal basalt-edge; do podman network rm "$net" >/dev/null 2>&1 || true; done
-    systemctl --user start basalt-internal-network.service basalt-edge-network.service
+    systemctl --user reset-failed basalt-forward.service basalt-edge-network.service 2>/dev/null || true
+    systemctl --user start basalt-internal-network.service
     internal_ok || die "basalt-internal is not the internal 10.89.5.0/24 network: not starting the server"
     systemctl --user start basalt.service          # returns once the model is loaded (Notify=healthy)
-    systemctl --user start basalt-forward.service
-    echo "started: $(systemctl --user is-active basalt.service) basalt (model loaded), $(systemctl --user is-active basalt-forward.service) basalt-forward"
+    echo "started: $(systemctl --user is-active basalt.service) basalt (model loaded), API on $publish"
 else
     if podman network exists basalt-internal && ! internal_ok; then
         echo "install.sh: warning: the existing basalt-internal network is not internal 10.89.5.0/24: run with --now" >&2
     fi
     if systemctl --user -q is-active basalt.service; then
-        echo "the running services keep their old settings until: ./install.sh --now (or systemctl --user restart basalt basalt-forward)"
+        echo "the running service keeps its old settings until: ./install.sh --now"
     else
-        echo "start: systemctl --user start basalt-forward   (it starts basalt and waits for its model)"
+        echo "start: systemctl --user start basalt   (it waits for its model)"
     fi
 fi

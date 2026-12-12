@@ -57,6 +57,7 @@ env:
   BASALT_REPO: jesdga95/basalt
   # Fully qualified runtime base (podman pulls it; a short name would need short-name resolution on the runner).
   DEBIAN_IMAGE: docker.io/library/debian:trixie-slim
+  DISTROLESS_IMAGE: gcr.io/distroless/cc-debian13:latest
   # Tool images, pinned by digest (the tag is for people).
   TRIVY_IMAGE: ghcr.io/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
   SYFT_IMAGE: docker.io/anchore/syft:v1.57.2@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a
@@ -147,7 +148,7 @@ jobs:
           # The CUDA and Python of Basalt's own linux-x64 release build, from its release workflow at that tag.
           gh api "repos/$BASALT_REPO/contents/.github/workflows/release.yml?ref=$basalt_tag" --jq .content \
               | base64 -d > "$RUNNER_TEMP/basalt-release.yml" || fail "cannot read Basalt's release workflow at $basalt_tag"
-          yq() { docker run --rm -i --network none "$YQ_IMAGE" "$1" < "$RUNNER_TEMP/basalt-release.yml"; }
+          yq() { podman run --rm -i --network none "$YQ_IMAGE" "$1" < "$RUNNER_TEMP/basalt-release.yml"; }
           entry='.jobs[].strategy.matrix.include[] | select(.platform == "linux-x64")'
           cuda=$(yq "$entry | (.cuda_version // \"\")" | sed -n 1p)
           [ -n "$cuda" ] || cuda=$(yq '.env.CUDA_VERSION')
@@ -250,6 +251,7 @@ jobs:
             echo "basalt_version=$(podman image inspect "$IMAGE:latest" --format '{{index .Labels "com.devitops.basalt.version"}}')"
             echo "cuda_base=$(podman image inspect "$CUDA_IMAGE" --format '{{.Digest}}')"
             echo "debian_base=$(podman image inspect "$DEBIAN_IMAGE" --format '{{.Digest}}')"
+            echo "distroless_base=$(podman image inspect "$DISTROLESS_IMAGE" --format '{{.Digest}}')"
           } >> "$GITHUB_OUTPUT"
           podman save --format docker-archive -o "$SCRATCH/image.tar" "$IMAGE:latest"
           ls -l "$SCRATCH/image.tar"
@@ -258,9 +260,9 @@ jobs:
         # One scan (one vulnerability database download): all findings as SARIF for the Security tab; the fixable ones
         # (with a fixed version) as a table for the job summary and the release notes.
         run: |
-          docker run --rm -v "$SCRATCH:/scan" "$TRIVY_IMAGE" image --input /scan/image.tar --scanners vuln \
+          podman run --rm -v "$SCRATCH:/scan" "$TRIVY_IMAGE" image --input /scan/image.tar --scanners vuln \
             --format json --output /scan/trivy-image.json
-          docker run --rm -v "$SCRATCH:/scan" "$TRIVY_IMAGE" convert --format sarif \
+          podman run --rm -v "$SCRATCH:/scan" "$TRIVY_IMAGE" convert --format sarif \
             --output /scan/trivy-image.sarif /scan/trivy-image.json
           cp "$SCRATCH/trivy-image.sarif" .
           jq -r -f .ci/.github/scripts/fixable-findings.jq "$SCRATCH/trivy-image.json" > fixable.md
@@ -268,7 +270,7 @@ jobs:
 
       - name: SBOM (Syft, SPDX JSON)
         run: |
-          docker run --rm -v "$SCRATCH:/scan" "$SYFT_IMAGE" docker-archive:/scan/image.tar -o spdx-json=/scan/sbom.spdx.json
+          podman run --rm -v "$SCRATCH:/scan" "$SYFT_IMAGE" docker-archive:/scan/image.tar -o spdx-json=/scan/sbom.spdx.json
           cp "$SCRATCH/sbom.spdx.json" sbom.spdx.json
           size=$(stat -c %s sbom.spdx.json); echo "SBOM: $size bytes"
           # actions/attest takes an SBOM of at most 16 MB.
@@ -290,8 +292,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           echo "$GH_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          # actions/attest pushes the attestations with the credentials in ~/.docker/config.json only.
-          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          # actions/attest pushes the attestations with the credentials in ~/.docker/config.json only: podman writes
+          # that file too (the same format).
+          echo "$GH_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin --authfile "$HOME/.docker/config.json"
           podman push --digestfile digest "$IMAGE:$TAG"
           echo "digest=$(cat digest)" >> "$GITHUB_OUTPUT"
 
@@ -330,6 +333,7 @@ jobs:
           BASALT_VERSION: ${{ steps.facts.outputs.basalt_version }}
           CUDA_BASE: ${{ steps.facts.outputs.cuda_base }}
           DEBIAN_BASE: ${{ steps.facts.outputs.debian_base }}
+          DISTROLESS_BASE: ${{ steps.facts.outputs.distroless_base }}
         run: |
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           echo "$IMAGE@$DIGEST" > image.txt
@@ -340,7 +344,7 @@ jobs:
           | --- | --- |
           | Image | \`${IMAGE}:${TAG}\` = \`${IMAGE}@${DIGEST}\` (also in \`image.txt\`) |
           | Attestations | SLSA build provenance and an SPDX SBOM (\`sbom.spdx.json\`, also attached) |
-          | Bases | CUDA libraries from \`${CUDA_IMAGE}@${CUDA_BASE}\`, runtime \`${DEBIAN_IMAGE}@${DEBIAN_BASE}\` |
+          | Bases | runtime \`${DISTROLESS_IMAGE}@${DISTROLESS_BASE}\` (distroless: no shell, no package manager); CUDA libraries from \`${CUDA_IMAGE}@${CUDA_BASE}\`; build stages on \`${DEBIAN_IMAGE}@${DEBIAN_BASE}\` |
 
           ### Security at release time
 

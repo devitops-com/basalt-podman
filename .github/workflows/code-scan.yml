@@ -85,7 +85,7 @@ jobs:
           persist-credentials: false
       - name: Hadolint (Containerfile)
         run: |
-          docker run --rm -v "$PWD:/repo:ro" -w /repo "$HADOLINT_IMAGE" hadolint --no-fail --format sarif Containerfile > hadolint.sarif
+          podman run --rm -v "$PWD:/repo:ro" -w /repo "$HADOLINT_IMAGE" hadolint --no-fail --format sarif Containerfile > hadolint.sarif
           python3 -c 'import json; r = json.load(open("hadolint.sarif"))["runs"][0]["results"]; print(f"hadolint: {len(r)} finding(s)")'
       - name: ShellCheck (build.sh, install.sh, release.sh)
         run: python3 .github/scripts/shellcheck_sarif.py shellcheck.sarif build.sh install.sh release.sh
@@ -111,7 +111,7 @@ jobs:
           persist-credentials: false
       - name: Trivy filesystem scan
         run: |
-          docker run --rm -v "$PWD:/src:ro" -v "$PWD:/out" "$TRIVY_IMAGE" fs --scanners misconfig,secret \
+          podman run --rm -v "$PWD:/src:ro" -v "$PWD:/out" "$TRIVY_IMAGE" fs --scanners misconfig,secret \
             --ignorefile /src/.trivyignore --format sarif --output /out/trivy-repo.sarif /src
       - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
@@ -162,7 +162,7 @@ jobs:
           TRIVY_USERNAME: ${{ github.actor }}
           TRIVY_PASSWORD: ${{ github.token }}
         run: |
-          docker run --rm -v "$PWD:/out" -e TRIVY_USERNAME -e TRIVY_PASSWORD "$TRIVY_IMAGE" image \
+          podman run --rm -v "$PWD:/out" -e TRIVY_USERNAME -e TRIVY_PASSWORD "$TRIVY_IMAGE" image \
             --scanners vuln --format sarif --output /out/trivy-image.sarif "$IMAGE_REF"
       - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         if: steps.image.outputs.ref != ''

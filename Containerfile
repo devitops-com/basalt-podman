@@ -16,8 +16,9 @@
 #   builder   source: compiles the engine (cmake + ninja; sm_120 on x86-64) and packages it with Basalt's script;
 #             release: unpacks the archive. Then stages the tree and the CUDA runtime libraries the engine links
 #             (from this stage's CUDA image) into /out
-#   runtime   Debian slim: socat for the forwarder container, the Basalt tree, the venv, the health check. No FFmpeg:
-#             Basalt's video input is optional and stays off (see the runtime stage)
+#   rootfs    lays out the writable HOME, /models and the CUDA libraries for the runtime
+#   runtime   distroless (no shell, no package manager): the Basalt tree, the venv, the health check. No FFmpeg:
+#             Basalt's video input is optional and stays off (see the rootfs stage)
 #
 # The install root is /opt/basalt: a Basalt binary takes the directory above bin/ as its root, reads data/profiles
 # there, runs the server with <root>/.venv/bin/python and finds basalt-vision beside itself; the server reads docs/
@@ -30,6 +31,7 @@
 
 ARG DEBIAN_IMAGE=docker.io/library/debian:trixie-slim
 ARG CUDA_IMAGE=docker.io/nvidia/cuda:13.1.2-devel-ubuntu24.04
+ARG DISTROLESS_IMAGE=gcr.io/distroless/cc-debian13:latest
 
 # ---------------------------------------------------------------- pyvenv stage
 FROM ${DEBIAN_IMAGE} AS pyvenv
@@ -81,6 +83,17 @@ RUN echo "python packages: ${PYTHON_PINS}, refresh ${REFRESH}" \
  && uv pip install --python /opt/basalt/.venv/bin/python -r /tmp/requirements.in \
  && uv pip freeze --python /opt/basalt/.venv/bin/python > /opt/basalt/.venv/requirements.installed.txt \
  && cat /opt/basalt/.venv/requirements.installed.txt
+
+# The uv-managed CPython ships pip (in its own site-packages, and a wheel of it for ensurepip), but nothing here uses
+# it: uv built the venv, the venv has no pip, and the container installs no packages. pip also vendors libraries of
+# its own, an old setuptools (pkg_resources) among them, which scanners report; so it goes.
+RUN set -eux; \
+    for d in /usr/local/python/cpython-*/; do \
+        [ -L "${d%/}" ] && continue; \
+        rm -rf "$d"lib/python3.*/site-packages/pip "$d"lib/python3.*/site-packages/pip-*.dist-info \
+               "$d"lib/python3.*/ensurepip/_bundled "$d"bin/pip "$d"bin/pip3 "$d"bin/pip3.*; \
+    done; \
+    ! /opt/basalt/.venv/bin/python -c "import pip" 2> /dev/null
 
 # ---------------------------------------------------------------- builder stage
 FROM ${CUDA_IMAGE} AS builder
@@ -149,77 +162,66 @@ RUN set -eux; \
           /usr/local/cuda/lib64/libcublasLt.so.13 \
           /out/cuda-lib/
 
-# ---------------------------------------------------------------- runtime stage
-FROM ${DEBIAN_IMAGE} AS runtime
+# ---------------------------------------------------------------- rootfs stage
+FROM ${DEBIAN_IMAGE} AS rootfs
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
-# Every package at its newest fix, the base image's own included: the security archive straight from
-# security.debian.org (the base lists it under its deb.debian.org CDN name; the build fails if the suite is not in
-# the indexes apt loaded), then upgrade, then socat for the forwarder container, which publishes the port while the
-# server's own container has no route out. No FFmpeg: Basalt loads it at run time only for video input, which is
-# optional (without it the server starts with `video off` and refuses a video with the reason), and FFmpeg's libraries
-# and their dependencies carried most of the image's vulnerable packages. No system Python: the venv's interpreter is
-# the uv-managed CPython under /usr/local/python, from the pyvenv stage. REFRESH (build.sh passes the UTC date)
-# re-runs this step — and the rest of this stage, not the compile — on the first build of each day, so a cached image
-# is at most a day behind Debian's security fixes.
-ARG REFRESH=unset
-RUN echo "apt refresh: ${REFRESH}" \
- && sed -i 's|^URIs: http://deb\.debian\.org/debian-security$|URIs: http://security.debian.org/debian-security|' \
-        /etc/apt/sources.list.d/debian.sources \
- && apt-get update \
- && codename=$(. /etc/os-release && echo "$VERSION_CODENAME") \
- && { apt-cache policy | grep -q "http://security\.debian\.org/debian-security ${codename}-security/main" \
-      || { echo "no ${codename}-security from security.debian.org in the apt indexes" >&2; exit 1; }; } \
- && apt-get upgrade -y \
- && apt-get install -y --no-install-recommends \
-        socat \
- && rm -rf /var/lib/apt/lists/*
+# The runtime is distroless: Debian's libc, libgcc, libstdc++, OpenSSL, zlib, zstd, CA certificates and time zones, and
+# no shell, no package manager, no other tool, no Debian package beyond those (the API's port is published by podman,
+# no forwarder runs in this image). This stage lays out what it adds besides the copies in the runtime stage: the
+# writable HOME (mode 1777, so the server can run as the host user's id, whatever that id is) and the /models mount
+# point, and the CUDA runtime and cuBLAS the engine links, from the builder's CUDA image, in the multiarch library
+# directory: the dynamic loader searches it by default, and distroless has no ldconfig. The driver's own libraries
+# (libcuda and the rest) are not in the image: the NVIDIA CDI device (nvidia.com/gpu=all) mounts the host's at run
+# time. No FFmpeg: Basalt loads it at run time only for its optional video input (without it the server starts with
+# `video off` and refuses a video with the reason).
+COPY --from=builder /out/cuda-lib/ /tmp/cuda-lib/
+RUN libdir=$(echo /usr/lib/*-linux-gnu) \
+ && mkdir -p "/rootfs${libdir}" /rootfs/home/basalt/.cache/basalt /rootfs/models \
+ && cp -a /tmp/cuda-lib/. "/rootfs${libdir}/" \
+ && chmod 1777 /rootfs/home/basalt /rootfs/home/basalt/.cache /rootfs/home/basalt/.cache/basalt
 
-# The CUDA runtime and cuBLAS the engine links, taken from the builder's toolkit — the same version the engine
-# was compiled with. The driver's own libraries (libcuda and the rest) are not in the image: the NVIDIA CDI
-# device (nvidia.com/gpu=all) mounts the host's at run time.
-COPY --from=builder /out/cuda-lib/ /usr/local/lib/basalt-cuda/
-RUN echo /usr/local/lib/basalt-cuda > /etc/ld.so.conf.d/basalt-cuda.conf && ldconfig
+# ---------------------------------------------------------------- runtime stage
+FROM ${DISTROLESS_IMAGE} AS runtime
+
+COPY --from=rootfs /rootfs/ /
 
 # The server's venv and the CPython it points at, at the paths the pyvenv stage built them at: the venv's own
 # scripts and symlinks name those paths absolutely.
 COPY --from=pyvenv /usr/local/python /usr/local/python
 COPY --from=pyvenv /opt/basalt/.venv /opt/basalt/.venv
-
-# HOME holds only .cache/basalt (the read-write mount: engine logs, the conversation disk cache, the token
-# totals). Mode 1777 so the server can run as the host user's id (UserNS=keep-id), whatever that id is.
-RUN mkdir -p /home/basalt/.cache/basalt /models \
- && chmod 1777 /home/basalt /home/basalt/.cache /home/basalt/.cache/basalt
 COPY basalt-health /usr/local/bin/basalt-health
 
-ENV PATH=/opt/basalt/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+# HOME holds only .cache/basalt (the read-write mount: engine logs, the conversation disk cache, the token totals),
+# mode 1777 (from the rootfs stage) so the server can run as the host user's id (UserNS=keep-id), whatever that id is.
+ENV PATH=/opt/basalt/bin:/usr/local/bin:/usr/bin:/bin \
     HOME=/home/basalt \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 
 # The Basalt tree (Basalt's release layout). It changes with every Basalt commit, so it comes after the stable
-# layers; it merges into /opt/basalt beside the venv.
+# layers; it merges into /opt/basalt beside the venv. No shell here: every RUN is in exec form.
 COPY --from=builder /out/basalt/ /opt/basalt/
-RUN /opt/basalt/.venv/bin/python -m compileall -q /opt/basalt/serve /opt/basalt/tools
+RUN ["/opt/basalt/.venv/bin/python", "-I", "-m", "compileall", "-q", "/opt/basalt/serve", "/opt/basalt/tools"]
 
-# Every library each executable links must resolve in this image.
-RUN set -eux; \
-    missing=$(ldd /opt/basalt/bin/* | grep 'not found' || true); \
-    [ -z "$missing" ] || { echo "unresolved libraries: $missing" >&2; exit 1; }
+# This image, checked (image-check.py): every library each executable links resolves, the engine starts, and the venv
+# imports every package Basalt lists.
+COPY image-check.py /tmp/image-check.py
+RUN ["/opt/basalt/.venv/bin/python", "-I", "/tmp/image-check.py"]
 
 ARG BASALT_VERSION=unknown
 ARG BASALT_COMMIT=unknown
 # The image's own identity is this packaging repository's: version (the release tag, gh-vX.Y.Z_basalt-vA.B.C or
 # rel-vX.Y.Z_basalt-<commit>, or `git describe` for a plain local build), revision (its commit) and source (the
-# registry links the package to it). The Basalt it carries is named by
-# the com.devitops.basalt.* labels; url points to upstream Basalt.
+# registry links the package to it). The Basalt it carries is named by the com.devitops.basalt.* labels; url points
+# to upstream Basalt.
 ARG IMAGE_VERSION=unknown
 ARG IMAGE_REVISION=unknown
 ARG IMAGE_SOURCE=https://github.com/devitops-com/basalt-podman
 # podman's layer cache keys a LABEL step on its text, not on the argument values in it (a RUN step keys on them):
 # this no-op RUN makes new values rebuild the labels instead of reusing a cached step with the old ones.
-RUN : "${BASALT_VERSION} ${BASALT_COMMIT} ${IMAGE_VERSION} ${IMAGE_REVISION} ${IMAGE_SOURCE}"
+RUN ["/opt/basalt/.venv/bin/python", "-I", "-c", "pass"]
 LABEL org.opencontainers.image.title="basalt" \
       org.opencontainers.image.description="Basalt LLM inference server for NVIDIA Blackwell" \
       org.opencontainers.image.version="${IMAGE_VERSION}" \
@@ -238,3 +240,17 @@ EXPOSE 8080
 ENTRYPOINT ["basalt"]
 CMD ["serve", "--config", "/models/basalt_config.json", "--host", "0.0.0.0", "--port", "8080", \
      "--totals-file", "/home/basalt/.cache/basalt/basalt_config.totals.json"]
+
+# ---------------------------------------------------------------- test stage
+# Not the image: the runtime above plus what Basalt's CI runs its server tests with (pytest, pytest-xdist, and
+# safetensors for its quality-suite tests; .github/workflows/ci.yml: pytest serve/tests -n auto --dist worksteal),
+# installed with the pinned uv into a copy of the venv's layer. release.sh builds it (TARGET=test ./build.sh, as
+# <image>-test) on top of the release image and runs the tests in it; the release image never holds any of it.
+FROM runtime AS test
+USER 0:0
+COPY --from=pyvenv /usr/local/bin/uv /usr/local/bin/uv
+ENV UV_NO_CACHE=1
+RUN ["/usr/local/bin/uv", "pip", "install", "--python", "/opt/basalt/.venv/bin/python", "pytest", "pytest-xdist", "safetensors"]
+USER 65534:65534
+ENTRYPOINT ["/opt/basalt/.venv/bin/python", "-m", "pytest"]
+CMD ["serve/tests", "-n", "auto", "--dist", "worksteal", "-q", "-p", "no:cacheprovider"]
