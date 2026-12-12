@@ -11,9 +11,14 @@
 #       release by itself.
 #   ./release.sh local vX.Y.Z [--yes]
 #       rel-vX.Y.Z_basalt-<commit>, compiled here by build.sh from the Basalt checkout's HEAD ($BASALT_SRC, default
-#       ~/git/basalt; clean, and on Basalt's main on GitHub), pushed to ghcr.io/<owner>/basalt (not attested, no
-#       GitHub release, :latest untouched), tagged in git (vX.Y.Z too when new) with the tags pushed, and the local
-#       units switched to it. A new vX.Y.Z is tagged on main's HEAD; an existing one needs HEAD to be that commit.
+#       ~/git/basalt; clean, and on Basalt's main on GitHub), with Debian's newest fixes and each Python package Basalt
+#       lists at its newest release as of now (a fresh refresh, whatever the day's cache holds); pushed to
+#       ghcr.io/<owner>/basalt (not attested, :latest untouched), tagged in git (vX.Y.Z too when
+#       new) with the tags pushed, and the local units switched to it. A new vX.Y.Z is tagged on main's HEAD; an
+#       existing one needs HEAD to be that commit. rel- releases keep up with Basalt's main and with security fixes:
+#       released again with the same two commits (to take new fixes), the tag gets a rebuild number, -2, -3, ...
+#       Also a GitHub pre-release (so "Latest" stays on gh-) with the image's digest, its SBOM and its fixable
+#       findings (Syft and Trivy, run here with the release workflow's pinned images).
 #   ./release.sh dry-run [--basalt-release vA.B.C] [--branch NAME] [--yes]
 #       The GitHub build and scans of a branch as pushed (default main), around a Basalt release; publishes nothing.
 #   ./release.sh install [gh-vX.Y.Z_basalt-vA.B.C | latest]
@@ -31,6 +36,13 @@ basalt_repo=jesdga95/basalt
 semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 
 die() { echo "release.sh: $*" >&2; exit 1; }
+# One EXIT trap for everything a command leaves behind: temporary directories and a ghcr.io login made for one push.
+tmp='' scan_dir='' logout_ghcr=''
+cleanup() {
+    rm -rf "${tmp:-}" "${scan_dir:-}"
+    [ -z "$logout_ghcr" ] || podman logout ghcr.io > /dev/null 2>&1 || true
+}
+trap cleanup EXIT
 usage() { sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0"; exit "${1:-0}"; }
 
 [ $# -gt 0 ] || usage 1
@@ -67,8 +79,7 @@ install_release() {
     # The units must match the image (its flags, health check, paths): render them with the release's own install.sh
     # and templates, whatever this checkout holds.
     git fetch --quiet origin "refs/tags/$tag:refs/tags/$tag" || die "cannot fetch the tag $tag"
-    tmp=$(mktemp -d)                                # global: the EXIT trap runs after this function returns
-    trap 'rm -rf "${tmp:-}"' EXIT
+    tmp=$(mktemp -d)                                # global: the EXIT trap removes it
     git archive "$tag" install.sh quadlet | tar -x -C "$tmp"
     "$tmp/install.sh" --image "$ref" --now
 }
@@ -245,7 +256,12 @@ if [ -z "$version_new" ]; then
     [ "$(git rev-parse HEAD)" = "$version_commit" ] && [ -z "$(git status --porcelain --untracked-files=no)" ] \
         || die "this checkout is not $version as tagged ($(git rev-parse --short "$version_commit")): check it out, or release a new version"
 fi
+# The tag; the same two commits released again (a rebuild for new fixes) get the next rebuild number, -2, -3, ...
 tag="rel-${version}_basalt-${basalt_commit:0:8}"
+if git rev-parse --verify --quiet "refs/tags/$tag" > /dev/null; then
+    last=$(git tag -l "$tag-*" | sed -n "s/^$tag-\([0-9][0-9]*\)\$/\1/p" | sort -n | tail -1)
+    tag="$tag-$(( ${last:-1} + 1 ))"
+fi
 ! git rev-parse --verify --quiet "refs/tags/$tag" > /dev/null || die "$tag exists already"
 # The active token's scopes (GitHub's X-OAuth-Scopes header), not any logged-in account's.
 scopes=$(gh api -i user 2>/dev/null | tr -d '\r' | sed -n 's/^[Xx]-[Oo][Aa]uth-[Ss]copes: //p' || true)
@@ -258,23 +274,71 @@ if [ -n "$version_new" ] && [ "$(git rev-list --count origin/main..main)" -gt 0 
     echo "           main is pushed with the tags ($(git rev-list --count origin/main..main) commit(s))"
 fi
 echo "  Basalt   ${basalt_commit:0:10} \"$basalt_subject\" (on $basalt_repo's main), compiled here (CUDA 13.1.2, Python 3.14.10)"
-echo "  then     push $image_remote:$tag (not attested, :latest untouched), push the git tag(s), switch the units here"
+[[ $tag =~ -[0-9]+$ ]] && echo "  rebuild  ${tag##*-} of these two commits: Debian's and the Python packages' newest releases as of now"
+echo "  then     scan it and write its SBOM, push $image_remote:$tag (not attested, :latest untouched), push the git"
+echo "           tag(s), create the GitHub pre-release $tag, switch the units here"
 confirm "go ahead?"
 
-VERSION=$tag IMAGE_SOURCE="https://github.com/$gh_repo" ./build.sh
-logged_in=$(podman login --get-login ghcr.io 2>/dev/null || true)
-if [ -z "$logged_in" ]; then                       # log in for this push only
-    trap 'podman logout ghcr.io > /dev/null 2>&1 || true' EXIT
+# A release takes Debian's fixes and the newest Python packages as of now, not as of the day's first build.
+VERSION=$tag IMAGE_SOURCE="https://github.com/$gh_repo" REFRESH="release-$(date -u +%Y%m%dT%H%M%SZ)" ./build.sh
+
+# Scan it and write its SBOM before anything is published, with the release workflow's pinned tool images.
+tool_image() { sed -n "s/^  $1: //p" .github/workflows/release.yml; }
+trivy_image=$(tool_image TRIVY_IMAGE)
+syft_image=$(tool_image SYFT_IMAGE)
+[[ $trivy_image == *@sha256:* && $syft_image == *@sha256:* ]] || die "cannot read the pinned Trivy and Syft images from release.yml"
+scan_dir=$(mktemp -d)
+podman save -q --format docker-archive -o "$scan_dir/image.tar" "localhost/basalt:$tag" \
+    || die "cannot save the image for the scan: nothing published"
+podman run --rm -v "$scan_dir:/scan:Z" "$trivy_image" image --input /scan/image.tar --scanners vuln --quiet \
+    --format json --output /scan/trivy.json || die "the Trivy scan failed: nothing published"
+podman run --rm -v "$scan_dir:/scan:Z" "$syft_image" docker-archive:/scan/image.tar --quiet \
+    -o spdx-json=/scan/sbom.spdx.json || die "the SBOM failed: nothing published"
+rm -f "$scan_dir/image.tar"
+jq -r -f .github/scripts/fixable-findings.jq "$scan_dir/trivy.json" > "$scan_dir/fixable.md" || die "jq failed on the scan"
+echo "scanned: $(head -1 "$scan_dir/fixable.md")"
+
+if [ -z "$(podman login --get-login ghcr.io 2>/dev/null || true)" ]; then    # log in for this push only
+    logout_ghcr=1
     gh auth token | podman login ghcr.io -u "$(gh api user --jq .login)" --password-stdin > /dev/null || die "podman login ghcr.io failed"
 fi
-push_rc=0
-podman push "localhost/basalt:$tag" "docker://$image_remote:$tag" || push_rc=$?
-if [ -z "$logged_in" ]; then podman logout ghcr.io > /dev/null 2>&1 || true; trap - EXIT; fi
-[ "$push_rc" -eq 0 ] || die "cannot push $image_remote:$tag: nothing tagged"
-echo "pushed $image_remote:$tag"
+podman push --digestfile "$scan_dir/digest" "localhost/basalt:$tag" "docker://$image_remote:$tag" \
+    || die "cannot push $image_remote:$tag: nothing tagged"
+if [ -n "$logout_ghcr" ]; then podman logout ghcr.io > /dev/null 2>&1 || true; logout_ghcr=''; fi
+digest=$(cat "$scan_dir/digest")
+echo "$image_remote@$digest" > "$scan_dir/image.txt"
+echo "pushed $image_remote:$tag ($digest)"
 tags=("$tag")
 if [ -n "$version_new" ]; then git tag "$version" "$version_commit"; tags=("$version" "$tag"); fi
 git tag "$tag" "$version_commit"
 push_tags "${tags[@]}" || { git tag -d "${tags[@]}" > /dev/null; exit 1; }
+
+# The GitHub pre-release: what it is, the image by digest, the SBOM, the fixable findings at release time.
+packages=$(podman run --rm --entrypoint cat "localhost/basalt:$tag" /opt/basalt/.venv/requirements.installed.txt | paste -sd ' ')
+{
+    echo "Basalt main at [${basalt_commit:0:10}](https://github.com/$basalt_repo/commit/$basalt_commit) (\"$basalt_subject\"),"
+    echo "compiled on a local build host by \`./release.sh local\` — **not built on GitHub and not attested** — and packaged by"
+    echo "[$version](https://github.com/$gh_repo/tree/$version) with CUDA 13.1.2, Python 3.14.10 and, instead of Basalt's pins,"
+    echo "the newest release of each Python package Basalt lists as of $(date -u +%F): $packages."
+    echo
+    echo "| | |"
+    echo "| --- | --- |"
+    echo "| Image | \`$image_remote:$tag\` = \`$image_remote@$digest\` (also in \`image.txt\`) |"
+    echo "| SBOM | \`sbom.spdx.json\` (Syft, attached) |"
+    echo
+    echo "### Security at release time"
+    echo
+    cat "$scan_dir/fixable.md"
+    echo
+    echo "Scanned with Trivy here when released. The daily scan re-checks the newest rel- image against each day's"
+    echo "vulnerability data, with all findings, fixable or not, in the repository's Security tab (code scanning, tool"
+    echo "Trivy, category trivy-image-rel); the SBOM lists every package."
+    echo
+    echo "Run it on a host with this repository checked out (not attested: there is no provenance to verify):"
+    echo "\`podman pull $image_remote@$digest && ./install.sh --image $image_remote@$digest --now\`."
+} > "$scan_dir/notes.md"
+gh release create "$tag" -R "$gh_repo" --verify-tag --prerelease --latest=false --title "$tag" \
+    --notes-file "$scan_dir/notes.md" "$scan_dir/sbom.spdx.json" "$scan_dir/image.txt" \
+    || die "$image_remote:$tag and the tag $tag are published, but the GitHub pre-release failed (gh release create $tag --verify-tag --prerelease --latest=false ...)"
 ./install.sh --image "localhost/basalt:$tag" --now
-echo "released $tag: running here, and $image_remote:$tag"
+echo "released $tag: running here, $image_remote:$tag, and $(gh release view "$tag" -R "$gh_repo" --json url --jq .url)"

@@ -5,7 +5,7 @@
 #   zizmor     GitHub Actions security audit of the workflows
 #   Hadolint   the Containerfile
 #   ShellCheck build.sh, install.sh, release.sh
-#   Trivy      misconfigurations and secrets in the repository; on the daily run also the published image's packages
+#   Trivy      misconfigurations and secrets in the repository; on the daily run also the newest gh- and rel- images
 name: Code scanning
 
 on:
@@ -119,11 +119,17 @@ jobs:
           category: trivy-repo
 
   trivy-image:
-    name: Trivy (published image)
-    # The daily run (and a manual one) re-scans the newest published image against today's vulnerability data.
+    name: Trivy (newest ${{ matrix.kind }}- image)
+    # The daily run (and a manual one) re-scans the newest published image of each kind — gh- (attested, from Basalt's
+    # release archives) and rel- (built locally from Basalt's main) — against today's vulnerability data: the image
+    # its newest GitHub release names in image.txt, by digest.
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [gh, rel]
     permissions:
       contents: read
       packages: read
@@ -132,23 +138,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Find the published image
+      - name: Find the newest ${{ matrix.kind }}- image
         id: image
         env:
+          KIND: ${{ matrix.kind }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          owner=${GITHUB_REPOSITORY_OWNER,,}
-          image="ghcr.io/$owner/basalt:latest"
-          # Only "no such package" means nothing to scan; any other error (auth, network) fails the job instead of
-          # letting the daily image scan pass while scanning nothing.
-          if gh api "orgs/$owner/packages/container/basalt" > /dev/null 2> err.txt \
-             || gh api "users/$owner/packages/container/basalt" > /dev/null 2>> err.txt; then
-            echo "ref=$image" >> "$GITHUB_OUTPUT"
-          elif grep -q "HTTP 404" err.txt && ! grep -qv "HTTP 404" err.txt; then
-            echo "::notice::$image is not published yet; nothing to scan"
-          else
-            echo "::error::cannot look up the basalt package: $(cat err.txt)"; exit 1
+          # The newest release of this kind (rel- releases are pre-releases); its image.txt names the image by digest.
+          tag=$(gh release list -R "$GITHUB_REPOSITORY" --limit 200 --json tagName,createdAt \
+                --jq "[.[] | select(.tagName | startswith(\"$KIND-\"))] | sort_by(.createdAt) | last | .tagName // empty")
+          if [ -z "$tag" ]; then
+            echo "::notice::no $KIND- release yet; nothing to scan"
+            exit 0
           fi
+          ref=$(gh release download "$tag" -R "$GITHUB_REPOSITORY" --pattern image.txt --output -)
+          [[ $ref =~ ^ghcr\.io/[a-z0-9._-]+/basalt@sha256:[0-9a-f]{64}$ ]] || { echo "::error::$tag names '$ref'"; exit 1; }
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "$tag: $ref"
       - name: Trivy image scan
         if: steps.image.outputs.ref != ''
         env:
@@ -162,4 +168,4 @@ jobs:
         if: steps.image.outputs.ref != ''
         with:
           sarif_file: trivy-image.sarif
-          category: trivy-image
+          category: trivy-image-${{ matrix.kind }}

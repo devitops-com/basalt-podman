@@ -11,12 +11,13 @@
 # apt packages are whatever the distributions serve at build time, and nvcc output differs between builds.
 #
 #   pyvenv    installs the pinned uv release (checksum-verified against the release's .sha256 asset), the CPython
-#             it manages, and the server's venv from Basalt's requirements.txt
+#             it manages, and the server's venv from Basalt's requirements.txt: its exact pins (release builds), or
+#             each of its packages at the newest release (source builds, PYTHON_PINS=newest)
 #   builder   source: compiles the engine (cmake + ninja; sm_120 on x86-64) and packages it with Basalt's script;
 #             release: unpacks the archive. Then stages the tree and the CUDA runtime libraries the engine links
 #             (from this stage's CUDA image) into /out
-#   runtime   Debian slim: FFmpeg for video input, socat for the forwarder container, the Basalt tree, the venv,
-#             the health check
+#   runtime   Debian slim: socat for the forwarder container, the Basalt tree, the venv, the health check. No FFmpeg:
+#             Basalt's video input is optional and stays off (see the runtime stage)
 #
 # The install root is /opt/basalt: a Basalt binary takes the directory above bin/ as its root, reads data/profiles
 # there, runs the server with <root>/.venv/bin/python and finds basalt-vision beside itself; the server reads docs/
@@ -63,9 +64,23 @@ ENV UV_PYTHON_INSTALL_DIR=/usr/local/python \
 ARG PYTHON_VERSION=3.14.10
 RUN uv python install "${PYTHON_VERSION}"
 
+# Basalt's requirements.txt pins every package exactly. basalt installs those pins (a gh- release: Basalt's own build,
+# Python and packages); newest takes each package's newest release instead (local builds and rel- releases, on another
+# Python anyway), resolved again on the first build of each day (REFRESH, the UTC date from build.sh). Either way the
+# installed versions are recorded in the venv, as requirements.installed.txt.
 COPY requirements.txt /tmp/requirements.txt
-RUN uv venv --python "${PYTHON_VERSION}" /opt/basalt/.venv \
- && uv pip install --python /opt/basalt/.venv/bin/python -r /tmp/requirements.txt
+ARG PYTHON_PINS=basalt
+ARG REFRESH=unset
+RUN echo "python packages: ${PYTHON_PINS}, refresh ${REFRESH}" \
+ && case "${PYTHON_PINS}" in \
+      basalt) cp /tmp/requirements.txt /tmp/requirements.in ;; \
+      newest) sed -E 's/^([A-Za-z0-9._-]+(\[[^]]*\])?)[[:space:]]*==[^;#[:space:]]*/\1/' /tmp/requirements.txt > /tmp/requirements.in ;; \
+      *) echo "PYTHON_PINS must be basalt or newest, not ${PYTHON_PINS}" >&2; exit 1 ;; \
+    esac \
+ && uv venv --python "${PYTHON_VERSION}" /opt/basalt/.venv \
+ && uv pip install --python /opt/basalt/.venv/bin/python -r /tmp/requirements.in \
+ && uv pip freeze --python /opt/basalt/.venv/bin/python > /opt/basalt/.venv/requirements.installed.txt \
+ && cat /opt/basalt/.venv/requirements.installed.txt
 
 # ---------------------------------------------------------------- builder stage
 FROM ${CUDA_IMAGE} AS builder
@@ -141,13 +156,15 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # Every package at its newest fix, the base image's own included: the security archive straight from
 # security.debian.org (the base lists it under its deb.debian.org CDN name; the build fails if the suite is not in
-# the indexes apt loaded), then upgrade, then FFmpeg 7 (Basalt loads FFmpeg 6, 7 or 8 at run time) for video input
-# and socat for the forwarder container, which publishes the port while the server's own container has no route out.
-# No system Python: the venv's interpreter is the uv-managed CPython under /usr/local/python, from the pyvenv stage.
-# APT_REFRESH (build.sh passes the UTC date) re-runs this step — and the rest of this stage, not the compile — on the
-# first build of each day, so a cached image is at most a day behind Debian's security fixes.
-ARG APT_REFRESH=unset
-RUN echo "apt refresh: ${APT_REFRESH}" \
+# the indexes apt loaded), then upgrade, then socat for the forwarder container, which publishes the port while the
+# server's own container has no route out. No FFmpeg: Basalt loads it at run time only for video input, which is
+# optional (without it the server starts with `video off` and refuses a video with the reason), and FFmpeg's libraries
+# and their dependencies carried most of the image's vulnerable packages. No system Python: the venv's interpreter is
+# the uv-managed CPython under /usr/local/python, from the pyvenv stage. REFRESH (build.sh passes the UTC date)
+# re-runs this step — and the rest of this stage, not the compile — on the first build of each day, so a cached image
+# is at most a day behind Debian's security fixes.
+ARG REFRESH=unset
+RUN echo "apt refresh: ${REFRESH}" \
  && sed -i 's|^URIs: http://deb\.debian\.org/debian-security$|URIs: http://security.debian.org/debian-security|' \
         /etc/apt/sources.list.d/debian.sources \
  && apt-get update \
@@ -156,7 +173,7 @@ RUN echo "apt refresh: ${APT_REFRESH}" \
       || { echo "no ${codename}-security from security.debian.org in the apt indexes" >&2; exit 1; }; } \
  && apt-get upgrade -y \
  && apt-get install -y --no-install-recommends \
-        socat libavcodec61 libavformat61 libavutil59 libswscale8 \
+        socat \
  && rm -rf /var/lib/apt/lists/*
 
 # The CUDA runtime and cuBLAS the engine links, taken from the builder's toolkit — the same version the engine

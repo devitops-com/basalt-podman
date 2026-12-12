@@ -202,6 +202,14 @@ jobs:
           ref: ${{ needs.plan.outputs.version_commit }}
           persist-credentials: false
 
+      # The workflow's own scripts, from the commit this workflow runs from: the version built above may predate them.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .ci
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
       - name: Basalt's release archive
         env:
           GH_TOKEN: ${{ github.token }}
@@ -247,17 +255,16 @@ jobs:
           ls -l "$SCRATCH/image.tar"
 
       - name: Trivy (image vulnerabilities)
-        # One scan (one vulnerability database download), converted to SARIF for code scanning and a table for the
-        # job summary.
+        # One scan (one vulnerability database download): all findings as SARIF for the Security tab; the fixable ones
+        # (with a fixed version) as a table for the job summary and the release notes.
         run: |
           docker run --rm -v "$SCRATCH:/scan" "$TRIVY_IMAGE" image --input /scan/image.tar --scanners vuln \
             --format json --output /scan/trivy-image.json
           docker run --rm -v "$SCRATCH:/scan" "$TRIVY_IMAGE" convert --format sarif \
             --output /scan/trivy-image.sarif /scan/trivy-image.json
-          docker run --rm -v "$SCRATCH:/scan" "$TRIVY_IMAGE" convert --format table --severity HIGH,CRITICAL \
-            --output /scan/trivy-image.txt /scan/trivy-image.json
           cp "$SCRATCH/trivy-image.sarif" .
-          { echo '### Trivy: HIGH and CRITICAL'; echo '```'; cat "$SCRATCH/trivy-image.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          jq -r -f .ci/.github/scripts/fixable-findings.jq "$SCRATCH/trivy-image.json" > fixable.md
+          { echo '### Trivy'; cat fixable.md; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: SBOM (Syft, SPDX JSON)
         run: |
@@ -334,6 +341,14 @@ jobs:
           | Image | \`${IMAGE}:${TAG}\` = \`${IMAGE}@${DIGEST}\` (also in \`image.txt\`) |
           | Attestations | SLSA build provenance and an SPDX SBOM (\`sbom.spdx.json\`, also attached) |
           | Bases | CUDA libraries from \`${CUDA_IMAGE}@${CUDA_BASE}\`, runtime \`${DEBIAN_IMAGE}@${DEBIAN_BASE}\` |
+
+          ### Security at release time
+
+          $(cat fixable.md)
+
+          Scanned with Trivy when released. The daily scan re-checks the newest gh- image against each day's
+          vulnerability data, with all findings, fixable or not, in the repository's Security tab (code scanning,
+          tool Trivy, category trivy-image-gh); the SBOM lists every package.
 
           Install it on a host with this repository checked out: \`./release.sh install ${TAG}\` (verifies both
           attestations, pulls this digest, switches the units to it with this release's install.sh). Verify by hand:

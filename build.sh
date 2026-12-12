@@ -29,10 +29,11 @@
 #                   builds; a release build names Basalt's, e.g. 3.12)
 #   IMAGE           the image name (default localhost/basalt; install.sh --image then names a build of another name)
 #   VERSION         the image tag and version label (default: `git describe` of this repository, as above)
-#   APT_REFRESH     re-runs the runtime stage's apt-get update and upgrade when it changes (default: the UTC date, so the
-#                   first build of a day takes Debian's newest fixes; any new value forces a refresh)
+#   REFRESH         re-runs the runtime stage's apt-get update and upgrade, and a source build's resolution of the
+#                   newest Python packages, when it changes (default: the UTC date, so the first build of a day takes
+#                   Debian's newest fixes and the newest packages; any new value forces a refresh)
 #   PULL            podman build --pull policy for the bases (default never; newer takes their updates, the CUDA
-#                   image included — the runtime's packages are upgraded daily either way, see APT_REFRESH)
+#                   image included — the runtime's packages are upgraded daily either way, see REFRESH)
 #   IMAGE_SOURCE    the image's org.opencontainers.image.source label (default: the Containerfile's, this repository);
 #                   the release workflow passes the building repository, so a fork labels its own image
 #   FORCE=1         build even with uncommitted changes in the checkout — the image still holds HEAD only
@@ -45,8 +46,8 @@ die() { echo "build.sh: $*" >&2; exit 1; }
 
 # The tag first: a bad VERSION fails before anything is staged.
 if [ -n "${VERSION:-}" ]; then
-    [[ $VERSION =~ ^(v[0-9]+\.[0-9]+\.[0-9]+|gh-v[0-9]+\.[0-9]+\.[0-9]+_basalt-v[0-9]+\.[0-9]+\.[0-9]+|rel-v[0-9]+\.[0-9]+\.[0-9]+_basalt-[0-9a-f]{8})$ ]] \
-        || die "VERSION '$VERSION' is not vX.Y.Z, gh-vX.Y.Z_basalt-vA.B.C or rel-vX.Y.Z_basalt-<8-hex commit>"
+    [[ $VERSION =~ ^(v[0-9]+\.[0-9]+\.[0-9]+|gh-v[0-9]+\.[0-9]+\.[0-9]+_basalt-v[0-9]+\.[0-9]+\.[0-9]+|rel-v[0-9]+\.[0-9]+\.[0-9]+_basalt-[0-9a-f]{8}(-[0-9]+)?)$ ]] \
+        || die "VERSION '$VERSION' is not vX.Y.Z, gh-vX.Y.Z_basalt-vA.B.C or rel-vX.Y.Z_basalt-<8-hex commit>[-N]"
     tag=$VERSION
 else
     tag=$(git -C "$here" describe --tags --match 'v[0-9]*' --dirty --always 2>/dev/null || echo dev)
@@ -74,6 +75,7 @@ if [ -n "${BASALT_TARBALL:-}" ]; then
         || die "$BASALT_TARBALL has no requirements.txt"
     cp "$BASALT_TARBALL" "$ctx/basalt.tar.gz"
     cuda_image=$CUDA_IMAGE
+    pins=basalt                                              # Basalt's own pins, as its release has them
 else
     from=source
     src=${BASALT_SRC:-$HOME/git/basalt}
@@ -97,6 +99,7 @@ build.sh: none of them: commit or stash, or FORCE=1 to build from HEAD anyway"
     # commit passed as BASALT_COMMIT (see its git stand-in).
     git -C "$src" archive --format=tar.gz -o "$ctx/basalt.tar.gz" "$full_commit"
     git -C "$src" show HEAD:requirements.txt > "$ctx/requirements.txt"
+    pins=newest                                              # each package's newest release (another Python anyway)
 fi
 install -m 0755 "$here/basalt-health.py" "$ctx/basalt-health"
 cp "$here/Containerfile" "$ctx/Containerfile"
@@ -130,7 +133,8 @@ podman build \
     --build-arg "PYTHON_VERSION=${PYTHON:-3.14.10}" \
     --build-arg "BASALT_VERSION=v${version}" --build-arg "BASALT_COMMIT=$commit" \
     --build-arg "IMAGE_VERSION=$tag" --build-arg "IMAGE_REVISION=$revision" \
-    --build-arg "APT_REFRESH=${APT_REFRESH:-$(date -u +%F)}" \
+    --build-arg "REFRESH=${REFRESH:-$(date -u +%F)}" \
+    --build-arg "PYTHON_PINS=$pins" \
     -t "$image:$tag" -t "$image:latest" "$ctx"
 echo "built $image:$tag (and :latest) from Basalt v${version} ($commit, $from build), image ID $(podman image inspect "$image:$tag" --format '{{.Id}}' | cut -c1-12)"
 echo "switch to it with: ./install.sh --now   (it keeps the options of the last install, the API key included)"
