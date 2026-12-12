@@ -328,6 +328,12 @@ podman run --rm -v "$scan_dir:/scan:Z" "$syft_image" docker-archive:/scan/image.
 rm -f "$scan_dir/image.tar"
 jq -r -f .github/scripts/fixable-findings.jq "$scan_dir/trivy.json" > "$scan_dir/fixable.md" || die "jq failed on the scan"
 echo "scanned: $(head -1 "$scan_dir/fixable.md")"
+# Everything the release notes need, gathered before anything is published: a failure here stops with nothing out.
+# The image has no shell and no cat: its own Python reads the list of installed packages.
+packages=$(podman run --rm --entrypoint /opt/basalt/.venv/bin/python "localhost/basalt:$tag" -I -c \
+           "print(' '.join(open('/opt/basalt/.venv/requirements.installed.txt').read().split()))") \
+    || die "cannot read the installed Python packages from the image: nothing published"
+[ -n "$packages" ] || die "the image lists no installed Python packages: nothing published"
 
 if [ -z "$(podman login --get-login ghcr.io 2>/dev/null || true)" ]; then    # log in for this push only
     logout_ghcr=1
@@ -351,7 +357,6 @@ git tag "$tag" "$version_commit"
 push_tags "${tags[@]}" || { git tag -d "${tags[@]}" > /dev/null; exit 1; }
 
 # The GitHub pre-release: what it is, the image by digest, the SBOM, the fixable findings at release time.
-packages=$(podman run --rm --entrypoint cat "localhost/basalt:$tag" /opt/basalt/.venv/requirements.installed.txt | paste -sd ' ')
 {
     echo "Basalt at [${basalt_commit:0:10}](https://github.com/$src_repo/commit/$basalt_commit) (\"$basalt_subject\"), the main of $src_repo,"
     echo "compiled on a local build host by \`./release.sh local\` — **not built on GitHub and not attested** — and packaged by"
