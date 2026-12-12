@@ -294,6 +294,7 @@ jobs:
           echo "$GH_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           # actions/attest pushes the attestations with the credentials in ~/.docker/config.json only: podman writes
           # that file too (the same format).
+          mkdir -p "$HOME/.docker"
           echo "$GH_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin --authfile "$HOME/.docker/config.json"
           podman push --digestfile digest "$IMAGE:$TAG"
           echo "digest=$(cat digest)" >> "$GITHUB_OUTPUT"
