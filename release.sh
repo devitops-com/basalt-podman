@@ -321,8 +321,14 @@ if [ -z "$(podman login --get-login ghcr.io 2>/dev/null || true)" ]; then    # l
     logout_ghcr=1
     gh auth token | podman login ghcr.io -u "$(gh api user --jq .login)" --password-stdin > /dev/null || die "podman login ghcr.io failed"
 fi
-podman push --digestfile "$scan_dir/digest" "localhost/basalt:$tag" "docker://$image_remote:$tag" \
-    || die "cannot push $image_remote:$tag: nothing tagged"
+# The registry can fail an upload with a transient error (a 503 mid-layer) that podman's own retries do not cover: try
+# up to three times; layers that arrived are not sent again.
+for attempt in 1 2 3; do
+    podman push --digestfile "$scan_dir/digest" "localhost/basalt:$tag" "docker://$image_remote:$tag" && break
+    [ "$attempt" -lt 3 ] || die "cannot push $image_remote:$tag (3 attempts): nothing tagged"
+    echo "push failed (attempt $attempt of 3); again in $((attempt * 30)) s"
+    sleep $((attempt * 30))
+done
 if [ -n "$logout_ghcr" ]; then podman logout ghcr.io > /dev/null 2>&1 || true; logout_ghcr=''; fi
 digest=$(cat "$scan_dir/digest")
 echo "$image_remote@$digest" > "$scan_dir/image.txt"
