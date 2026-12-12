@@ -329,10 +329,12 @@ rm -f "$scan_dir/image.tar"
 jq -r -f .github/scripts/fixable-findings.jq "$scan_dir/trivy.json" > "$scan_dir/fixable.md" || die "jq failed on the scan"
 echo "scanned: $(head -1 "$scan_dir/fixable.md")"
 # Everything the release notes need, gathered before anything is published: a failure here stops with nothing out.
-# The image has no shell and no cat: its own Python reads the list of installed packages.
-packages=$(podman run --rm --entrypoint /opt/basalt/.venv/bin/python "localhost/basalt:$tag" -I -c \
-           "print(' '.join(open('/opt/basalt/.venv/requirements.installed.txt').read().split()))") \
-    || die "cannot read the installed Python packages from the image: nothing published"
+# The list of installed Python packages is copied out of the image (a created, never started container): nothing in
+# the image runs for it.
+ctr=$(podman create "localhost/basalt:$tag") || die "cannot create a container from the image: nothing published"
+packages=$(podman cp "$ctr:/opt/basalt/.venv/requirements.installed.txt" - | tar -xO | paste -sd ' ') \
+    || { podman rm "$ctr" > /dev/null 2>&1; die "cannot read the installed Python packages from the image: nothing published"; }
+podman rm "$ctr" > /dev/null
 [ -n "$packages" ] || die "the image lists no installed Python packages: nothing published"
 
 if [ -z "$(podman login --get-login ghcr.io 2>/dev/null || true)" ]; then    # log in for this push only
