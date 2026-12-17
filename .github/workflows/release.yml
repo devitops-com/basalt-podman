@@ -339,6 +339,18 @@ jobs:
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           echo "$IMAGE@$DIGEST" > image.txt
           cat > notes.md <<EOF
+          **The official Basalt ${BASALT_TAG}**, as Basalt released it, in a container image built and attested on GitHub. This is the kind of release that [\`get.sh\`](https://github.com/${GITHUB_REPOSITORY}#install) installs.
+
+          | At a glance | |
+          | --- | --- |
+          | Kind | gh-: Basalt's official release archive, unchanged |
+          | Basalt | ${BASALT_TAG} |
+          | Built | on GitHub, by the release workflow; build provenance and SBOM attested |
+          | Python | ${PYTHON}, with the package versions Basalt pins |
+          | The other kind | rel- pre-releases: Basalt's development branch compiled on a local host, with a newer Python and newer packages, not attested |
+
+          The gh- and rel- releases of one packaging version (here ${VERSION}) are tags on the same commit of this repository, so GitHub's "compare" shows no difference between them: they differ in the image, not in this repository's files. [What the two kinds are](https://github.com/${GITHUB_REPOSITORY}/blob/main/BUILD.md#releases).
+
           Basalt [${BASALT_TAG}](https://github.com/${BASALT_REPO}/releases/tag/${BASALT_TAG}) (\`${BASALT_VERSION}\`, commit [${BASALT_COMMIT:0:10}](https://github.com/${BASALT_REPO}/commit/${BASALT_COMMIT})), its official \`${ASSET}\` (\`${ASSET_DIGEST}\`) unchanged, packaged by [${VERSION}](https://github.com/${GITHUB_REPOSITORY}/tree/${VERSION}) with the CUDA ${CUDA} runtime libraries and Python ${PYTHON} that Basalt's release build uses, by [this workflow run](${run_url}).
 
           | | |
@@ -355,11 +367,14 @@ jobs:
           vulnerability data, with all findings, fixable or not, in the repository's Security tab (code scanning,
           tool Trivy, category trivy-image-gh); the SBOM lists every package.
 
-          Install it on a host with this repository checked out: \`./release.sh install ${TAG}\` (verifies both
+          Install it with one command, model included ([README](https://github.com/${GITHUB_REPOSITORY}#install)):
+          \`curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/get.sh | BASALT_PODMAN_REPO=${GITHUB_REPOSITORY} bash -s -- --release ${TAG}\`.
+          Or on a host with this repository checked out: \`./release.sh install ${TAG}\` (verifies both
           attestations, pulls this digest, switches the units to it with this release's install.sh). Verify by hand:
           \`gh attestation verify oci://${IMAGE}@${DIGEST} --repo ${GITHUB_REPOSITORY}\`.
           EOF
-          gh release create "$TAG" --target "$VERSION_COMMIT" --title "$TAG" --latest="$LATEST" \
+          gh release create "$TAG" --target "$VERSION_COMMIT" --latest="$LATEST" \
+            --title "Basalt ${BASALT_TAG}: the official release, attested (packaging ${VERSION})" \
             --notes "$(cat notes.md)" --generate-notes sbom.spdx.json image.txt
 
       - name: Move latest

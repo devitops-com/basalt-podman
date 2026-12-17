@@ -4,7 +4,7 @@
 #   CodeQL     the workflows (actions) and the Python scripts, security-extended queries
 #   zizmor     GitHub Actions security audit of the workflows
 #   Hadolint   the Containerfile
-#   ShellCheck build.sh, install.sh, release.sh
+#   ShellCheck build.sh, get.sh, install.sh, release.sh
 #   Trivy      misconfigurations and secrets in the repository; on the daily run also the newest gh- and rel- images
 name: Code scanning
 
@@ -87,8 +87,8 @@ jobs:
         run: |
           podman run --rm -v "$PWD:/repo:ro" -w /repo "$HADOLINT_IMAGE" hadolint --no-fail --format sarif Containerfile > hadolint.sarif
           python3 -c 'import json; r = json.load(open("hadolint.sarif"))["runs"][0]["results"]; print(f"hadolint: {len(r)} finding(s)")'
-      - name: ShellCheck (build.sh, install.sh, release.sh)
-        run: python3 .github/scripts/shellcheck_sarif.py shellcheck.sarif build.sh install.sh release.sh
+      - name: ShellCheck (build.sh, get.sh, install.sh, release.sh)
+        run: python3 .github/scripts/shellcheck_sarif.py shellcheck.sarif build.sh get.sh install.sh release.sh
       - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           sarif_file: hadolint.sarif

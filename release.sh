@@ -350,6 +350,8 @@ packages=$(podman cp "$ctr:/opt/basalt/.venv/requirements.installed.txt" - | tar
     || { podman rm "$ctr" > /dev/null 2>&1; die "cannot read the installed Python packages from the image: nothing published"; }
 podman rm "$ctr" > /dev/null
 [ -n "$packages" ] || die "the image lists no installed Python packages: nothing published"
+basalt_version=$(podman image inspect "localhost/basalt:$tag" --format '{{index .Labels "com.devitops.basalt.version"}}') \
+    && [ -n "$basalt_version" ] || die "cannot read Basalt's version from the image's labels: nothing published"
 
 if [ -z "$(podman login --get-login ghcr.io 2>/dev/null || true)" ]; then    # log in for this push only
     logout_ghcr=1
@@ -372,8 +374,22 @@ if [ -n "$version_new" ]; then git tag "$version" "$version_commit"; tags=("$ver
 git tag "$tag" "$version_commit"
 push_tags "${tags[@]}" || { git tag -d "${tags[@]}" > /dev/null; exit 1; }
 
-# The GitHub pre-release: what it is, the image by digest, the SBOM, the fixable findings at release time.
+# The GitHub pre-release: what it is (first, and in its title: the tag alone tells a visitor nothing, and the two kinds
+# of release of one version are tags on one commit, so GitHub's compare shows no difference), the image by digest,
+# the SBOM, the fixable findings at release time.
 {
+    echo "**Basalt's development branch at ${basalt_commit:0:8}** ($basalt_version and later commits), compiled on a local build host with the newest Python packages. A pre-release: not built on GitHub and **not attested**. [\`get.sh\`](https://github.com/$gh_repo#install) does not install it: the official release is the one marked Latest."
+    echo
+    echo "| At a glance | |"
+    echo "| --- | --- |"
+    echo "| Kind | rel-: Basalt compiled from source on a local host |"
+    echo "| Basalt | $basalt_version plus the commits up to [${basalt_commit:0:8}](https://github.com/$src_repo/commit/$basalt_commit), the main of $src_repo |"
+    echo "| Built | locally, by \`./release.sh local\`; Basalt's server tests run in the image first; not attested |"
+    echo "| Python | 3.14.10, with each package Basalt lists at its newest release |"
+    echo "| The other kind | gh- releases: Basalt's official release archive, built and attested on GitHub |"
+    echo
+    echo "The gh- and rel- releases of one packaging version (here $version) are tags on the same commit of this repository, so GitHub's \"compare\" shows no difference between them: they differ in the image, not in this repository's files. [What the two kinds are](https://github.com/$gh_repo/blob/main/BUILD.md#releases)."
+    echo
     echo "Basalt at [${basalt_commit:0:10}](https://github.com/$src_repo/commit/$basalt_commit) (\"$basalt_subject\"), the main of $src_repo,"
     echo "compiled on a local build host by \`./release.sh local\` — **not built on GitHub and not attested** — and packaged by"
     echo "[$version](https://github.com/$gh_repo/tree/$version) with CUDA 13.1.2, Python 3.14.10 and, instead of Basalt's pins,"
@@ -396,7 +412,8 @@ push_tags "${tags[@]}" || { git tag -d "${tags[@]}" > /dev/null; exit 1; }
     echo "Run it on a host with this repository checked out (not attested: there is no provenance to verify):"
     echo "\`podman pull $image_remote@$digest && ./install.sh --image $image_remote@$digest --now\`."
 } > "$scan_dir/notes.md"
-gh release create "$tag" -R "$gh_repo" --verify-tag --prerelease --latest=false --title "$tag" \
+gh release create "$tag" -R "$gh_repo" --verify-tag --prerelease --latest=false \
+    --title "Basalt main at ${basalt_commit:0:8} ($basalt_version+): built locally, not attested (packaging $version)" \
     --notes-file "$scan_dir/notes.md" "$scan_dir/sbom.spdx.json" "$scan_dir/image.txt" \
     || die "$image_remote:$tag and the tag $tag are published, but the GitHub pre-release failed (gh release create $tag --verify-tag --prerelease --latest=false ...)"
 ./install.sh --image "localhost/basalt:$tag" --now

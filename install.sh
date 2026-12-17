@@ -5,7 +5,8 @@
 # defaults below, so a plain `./install.sh --now` after a rebuild keeps the model folder, the published address, the
 # host names and the API key. The image is not saved: it is --image's, else the local build's.
 #
-#   --model-dir DIR      models and basalt_config.json, mounted read-only (default /var/cache/devai/basalt)
+#   --model-dir DIR      models and basalt_config.json, mounted read-only (default ~/.local/share/basalt; get.sh
+#                        makes the folder, with a model and a basalt_config.json, where there is none)
 #   --cache-dir DIR      Basalt's cache, mounted read-write (default ~/.cache/basalt)
 #   --publish ADDR:PORT  where the API is published (default 0.0.0.0:8080: this machine and the LAN)
 #   --allowed-host NAME  a host name clients use for this machine (repeatable; replaces the saved list; default
@@ -23,7 +24,7 @@ die() { echo "install.sh: $*" >&2; exit 1; }
 conf=${XDG_CONFIG_HOME:-$HOME/.config}/basalt-podman/install.conf
 
 # Defaults, then the last install's options, then this command line.
-model_dir=/var/cache/devai/basalt
+model_dir=${XDG_DATA_HOME:-$HOME/.local/share}/basalt
 cache_dir=$HOME/.cache/basalt
 publish=0.0.0.0:8080
 hosts="$(hostname) $(hostname).local"
@@ -56,8 +57,10 @@ done
 
 # Every value goes into a unit line. Paths: ":" would split a Volume=, "%" is a systemd specifier, "$" an expansion.
 plain_path() { case $1 in *[%\$:[:space:]]*|"") die "$2 path '$1': empty, or ':', '%', '\$' or whitespace" ;; esac; }
-model_dir=$(realpath -e "$model_dir") || die "model folder $model_dir missing"
-[ -f "$model_dir/basalt_config.json" ] || die "$model_dir/basalt_config.json missing"
+model_dir=$(realpath -e "$model_dir") \
+    || die "model folder $model_dir missing (get.sh makes it, with a model and a basalt_config.json; or --model-dir DIR)"
+[ -f "$model_dir/basalt_config.json" ] \
+    || die "$model_dir/basalt_config.json missing (get.sh downloads a model and writes one into a folder that has none)"
 mkdir -p "$cache_dir"
 cache_dir=$(realpath -e "$cache_dir")
 plain_path "$model_dir" model; plain_path "$cache_dir" cache
@@ -121,7 +124,7 @@ echo "  API     http://$publish/v1 (plain HTTP)${key_file:+, API key from $key_f
 if [ -z "$key_file" ] && [[ $publish != 127.* && $publish != "[::1]"* ]]; then
     echo "install.sh: warning: no API key: anyone who can reach $publish can use the model (--api-key-file FILE)" >&2
 fi
-[ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" = yes ] \
+[ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" = yes ] \
     || echo "install.sh: note: linger is off, so the services start at login, not at boot (loginctl enable-linger)"
 
 internal_ok() {
