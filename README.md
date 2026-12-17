@@ -4,7 +4,8 @@ Runs the [Basalt](https://github.com/jesdga95/basalt) LLM server in rootless Pod
 
 - **Image** `localhost/basalt:<tag>` (and `:latest`) built here, or `ghcr.io/devitops-com/basalt:<release tag>` (see
   [where to find the images, and their security status](#where-to-find-the-images-and-their-security-status)): Basalt's release tree — the binaries, the server, the expert profiles, draft vocabularies and
-  docs, exactly as Basalt's own release archive lays them out — with the CUDA runtime and cuBLAS the engine links,
+  docs, exactly as Basalt's own release archive lays them out — with the CUDA libraries the engine needs (cuBLAS;
+  before Basalt 0.8.0 also the CUDA runtime, which later versions carry inside the programs),
   a CPython venv for the server (uv-managed), on a distroless Debian 13 runtime (no shell, no package manager). Built here, Basalt is compiled from the checkout's
   HEAD (CUDA 13.1.2, Python 3.14.10); on GitHub, a gh- release is Basalt's official release archive, unchanged, with
   the CUDA and Python of Basalt's own release build. No models, no config, nothing from the build host. Pinned, not
@@ -46,7 +47,8 @@ The build host and the run host are usually the same machine.
   download —, `docker.io/library/debian:trixie-slim` for the build stages and `gcr.io/distroless/cc-debian13` for the
   runtime); the apt repositories (Ubuntu's and NVIDIA's CUDA repository
   for the builder's cmake, ninja and Python; Debian's for curl); GitHub (the pinned
-  uv release, and CPython from python-build-standalone); PyPI (the venv's packages). With the default `PULL=never` the
+  uv release, and CPython from python-build-standalone); PyPI (the venv's packages); for the test image
+  (`TARGET=test`) also nodejs.org (the pinned Node.js release) and PyPI again (pytest). With the default `PULL=never` the
   bases must already be local — the script says so and exits; `PULL=newer` pulls as needed.
 - Network, later builds: none while the build stages' cached layers are kept (see [Build](#build)). `podman image
   prune` or `podman system prune` removes them; the next build then downloads and compiles everything again.
@@ -137,38 +139,51 @@ commit keeps the compile cached); the release workflow passes Basalt's official 
 
 1. **pyvenv** — `debian:trixie-slim`. Downloads the pinned uv release from GitHub and verifies it against the checksum
    asset published beside the tarball (the release is immutable on GitHub), installs the CPython (`3.14.10` here;
-   Basalt's for a release archive), and builds the server's venv from Basalt's `requirements.txt`: from a release
-   archive with its exact pins, as Basalt's release has them; from the source with each listed package at its newest
-   release (`PYTHON_PINS=newest`, resolved again daily with `REFRESH`). The installed versions are recorded in the image
+   Basalt's for a release archive), and builds the server's venv from Basalt's own list of its packages
+   (`pyproject.toml` and `uv.lock`; `requirements.txt` before Basalt 0.8.0): from a release archive with its exact
+   pins, as Basalt's release has them; from the source with each listed package at its newest release
+   (`PYTHON_PINS=newest`, resolved again daily with `REFRESH`). From 0.8.0 on `basalt serve` checks the venv against
+   `uv.lock` before it starts and refuses any other version, so the venv is the one `uv sync --locked` makes, as
+   Basalt's own build makes it; for the newest packages the lock is resolved again first (see [Python](#python)) and
+   the image carries that lock in place of Basalt's. The installed versions are recorded in the image
    as `/opt/basalt/.venv/requirements.installed.txt`. pip goes: python-build-standalone's CPython ships it (with
    libraries it vendors, an old setuptools among them), but uv builds the venv and nothing in the image installs
    packages. It comes first, so a network failure stops the build before the compile. The uv binary itself stays out
    of the final image.
 2. **builder** — from the source: `nvidia/cuda:13.1.2-devel-ubuntu24.04`; unpacks the archive (a stand-in `git` lets
    Basalt stamp the real commit, the one `build.sh` archived), configures and builds as Basalt's release workflow
-   does (`Release`, no tests, the default target; `-DBASALT_MODELS=qwen4exp` by default) and packs the tree with
+   does (`Release`, no tests, the default target, and from Basalt 0.8.0 on `-DBASALT_PYTHON_ENV=OFF` and
+   `-DBASALT_CUDA_RUNPATH=OFF`: the venv is the pyvenv stage's work, and the programs get no RUNPATH of the build's
+   CUDA folder; `-DBASALT_MODELS=qwen4exp` by default) and packs the tree with
    Basalt's own `tools/package_release.py`. From a release archive: Basalt's CUDA runtime image (e.g.
    `nvidia/cuda:13.0.2-runtime-ubuntu24.04`); unpacks the archive as it is. Either way `/out` gets Basalt's release
    layout — `bin`, `serve` (without its tests), three tools, `data`, `docs` (without its web-only folders), the
-   licences — and the three CUDA libraries the engine links, from this stage's CUDA image. The compile tree is deleted
-   within the same step and never lands in a layer.
+   licences — and the CUDA libraries the engine needs, from this stage's CUDA image: cuBLAS (linked before Basalt
+   0.8.0; from 0.8.0 on the engine loads it by name on first use) and, only where a program links it, the CUDA runtime
+   (from 0.8.0 on it is inside the programs). The compile tree is deleted within the same step and never lands in a
+   layer.
 3. **rootfs** — `debian:trixie-slim`. Lays out what the runtime gets besides the copies: the writable HOME, `/models`
    and the CUDA libraries in the multiarch library directory (distroless has no `ldconfig`; the loader searches that
    directory by default).
 4. **runtime** — `gcr.io/distroless/cc-debian13`: Debian 13's libc, libgcc, libstdc++, OpenSSL, zlib, zstd, CA
    certificates and time zones, and nothing else: no shell, no package manager, no Debian package added. Copies the
    tree, the CUDA libraries and the venv with its interpreter from the other stages; byte-compiles the Python; runs
-   `image-check.py` in the image (every library each executable links resolves, the engine starts, the venv imports
-   every package Basalt lists: the build fails otherwise); stamps the version and commit labels; sets the default user
+   `image-check.py` in the image (every library each executable links resolves, cuBLAS loads by name, the engine
+   starts, the venv imports every package Basalt lists and, where Basalt has a `uv.lock`, holds exactly the versions
+   it pins — Basalt's own check, the one `basalt serve` makes before it starts — with `pyproject.toml` pinning the
+   same: the build fails otherwise); stamps the
+   version and commit labels; sets the default user
    to `nobody`. Every step here is in exec form, and the health checks are too (no `/bin/sh`). No FFmpeg: Basalt's
    video input is optional and stays off (see [Notes](#notes)).
 
-A fifth stage, **test**, is not the image: the runtime plus pytest and pytest-xdist, for `release.sh` to run Basalt's
+A fifth stage, **test**, is not the image: the runtime plus pytest and pytest-xdist and the two programs some of
+Basalt's server tests start (Node.js, for the console page's scripts, and `openssl`, for a test certificate; a stage
+of their own, **testtools**, fetches them, and a build of the image skips it), for `release.sh` to run Basalt's
 server tests in the image it releases, as Basalt's CI runs them (`TARGET=test ./build.sh` builds it).
 
 What re-runs when (with the stage caches kept): any change to a tracked Basalt file re-runs the compile; changing
-`BASALT_MODELS` or `BUILD_JOBS` re-runs only the compile; `UV_VERSION`, `PYTHON` or `requirements.txt` re-run the venv
-steps; a new commit of this repository re-runs only the final label step; the first build of each UTC day re-runs the
+`BASALT_MODELS` or `BUILD_JOBS` re-runs only the compile; `UV_VERSION`, `PYTHON` or Basalt's package list (`uv.lock`
+with `pyproject.toml`, or `requirements.txt`) re-run the venv steps; a new commit of this repository re-runs only the final label step; the first build of each UTC day re-runs the
 venv steps of a source build (the newest packages; `REFRESH`, default the date), so a cached image is at most a day
 behind PyPI's releases; everything else hits cached layers. The tag
 is this repository's (`VERSION`, a release tag, else `git describe`: `v0.1.0`, `v0.1.0-3-g1a2b3c4` between versions,
@@ -202,17 +217,36 @@ Basalt's release workflow, as they use its CUDA, and Basalt's exact package pins
 Basalt lists at its newest release instead (another Python anyway): Basalt's pins can lag behind security fixes (its
 `pillow==12.3.0` has 43 known vulnerabilities fixed in 13.0.0). The image records what it installed in
 `/opt/basalt/.venv/requirements.installed.txt`; the server tests below are the check that the newer packages still
-suit Basalt.
+suit Basalt. From 0.8.0 on Basalt pins its packages in `uv.lock`, and `basalt serve` starts only with exactly the
+versions `/opt/basalt/uv.lock` pins. So an image built here resolves that lock again, for the newest releases and for
+its own Python alone (`requires-python` becomes `==3.14.*`, which gives one version of each package), pins each
+package in `pyproject.toml` at the version it got, as Basalt keeps that file, and carries those two files in place of
+Basalt's: the lock in the image is the one its venv was made from.
 
 After a Basalt update, run its server tests in the image, as Basalt's CI runs them (`pytest serve/tests -n auto
 --dist worksteal`, with Basalt's `conftest.py`), against a checkout of the same commit and without network; about half
-a minute for its roughly 2,100 tests. The test stage is the image plus pytest and pytest-xdist; its default command is
+a minute for its roughly 2,100 tests. The test stage is the image plus pytest, pytest-xdist, Node.js (`NODE_VERSION`,
+default 26.15.0, the official build, verified against the checksums published with it) and `openssl`, so the tests
+that start those two run in it too; the tests that still skip there need a LAN address or IPv6 (the run has no
+network), a model pack, the `openai` package or Windows. Its default command is
 that one (`release.sh local` does the same before every rel- release):
 
 ```sh
 TARGET=test ./build.sh                  # builds localhost/basalt-test:<tag>, on top of the image ./build.sh made
 podman run --rm --network none --userns=keep-id -v ~/git/basalt:/src:ro -w /src -e PYTHONDONTWRITEBYTECODE=1 \
     localhost/basalt-test:<tag>
+```
+
+From Basalt 0.8.0 on its tests check the venv against the checkout's `uv.lock`, and that lock against its
+`pyproject.toml`: the image's two files have to stand in for the checkout's, mounted over them (`release.sh local`
+does that too):
+
+```sh
+ctr=$(podman create localhost/basalt:<tag>)
+for f in pyproject.toml uv.lock; do podman cp "$ctr:/opt/basalt/$f" - | tar -xO > "/tmp/$f"; done; podman rm "$ctr"
+podman run --rm --network none --userns=keep-id -v ~/git/basalt:/src:ro \
+    -v /tmp/pyproject.toml:/src/pyproject.toml:ro -v /tmp/uv.lock:/src/uv.lock:ro \
+    -w /src -e PYTHONDONTWRITEBYTECODE=1 localhost/basalt-test:<tag>
 ```
 
 A failure that 3.12 does not show is a 3.14 difference to investigate before deploying the image.
@@ -239,7 +273,7 @@ names both versions, and there are two kinds:
 | --- | --- | --- |
 | Basalt | an official release, its `basalt-vA.B.C-linux-x64.tar.gz` unchanged (checked against the sha256 GitHub records for it) | the HEAD of the Basalt checkout (`~/git/basalt`, a clone of a Basalt fork), on its origin's main on GitHub (8 hex digits), compiled here |
 | CUDA, Python | Basalt's release build's (13.0.2 and 3.12 at v0.7.3), read from Basalt's release workflow | 13.1.2 and 3.14.10 (this project's) |
-| Python packages | Basalt's exact pins (`requirements.txt`) | each package Basalt lists, at its newest release at build time |
+| Python packages | Basalt's exact pins (`uv.lock`; `requirements.txt` before Basalt 0.8.0) | each package Basalt lists, at its newest release at build time (from Basalt 0.8.0 on with `uv.lock` resolved again for them: see [Python](#python)) |
 | Built | on GitHub's runners, by the release workflow | here, by `build.sh`; Basalt's server tests run in the image before anything is published |
 | Published | `ghcr.io/<owner>/basalt:<tag>` and `latest` (the newest version around Basalt's newest release), SLSA build provenance and SPDX SBOM attestations, a GitHub release ("Latest") with the SBOM, the digest (`image.txt`) and the fixable findings, the git tag | `ghcr.io/<owner>/basalt:<tag>` (not attested, `latest` untouched), a GitHub pre-release with the SBOM, the digest and the fixable findings (scanned here), the git tag |
 | Started | daily (05:41 UTC) for each new Basalt release, by itself; `./release.sh publish` for a new vX.Y.Z | `./release.sh local`; again with the same commits for new security fixes: rebuild `-2`, `-3`, … |

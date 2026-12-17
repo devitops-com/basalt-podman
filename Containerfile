@@ -11,11 +11,12 @@
 # apt packages are whatever the distributions serve at build time, and nvcc output differs between builds.
 #
 #   pyvenv    installs the pinned uv release (checksum-verified against the release's .sha256 asset), the CPython
-#             it manages, and the server's venv from Basalt's requirements.txt: its exact pins (release builds), or
-#             each of its packages at the newest release (source builds, PYTHON_PINS=newest)
+#             it manages, and the server's venv from Basalt's own list of its packages: what uv.lock pins (Basalt
+#             0.8.0 and later), or requirements.txt (before) with its exact pins (release builds) or each of its
+#             packages at the newest release (source builds, PYTHON_PINS=newest)
 #   builder   source: compiles the engine (cmake + ninja; sm_120 on x86-64) and packages it with Basalt's script;
-#             release: unpacks the archive. Then stages the tree and the CUDA runtime libraries the engine links
-#             (from this stage's CUDA image) into /out
+#             release: unpacks the archive. Then stages the tree and the CUDA libraries the engine needs (from this
+#             stage's CUDA image) into /out
 #   rootfs    lays out the writable HOME, /models and the CUDA libraries for the runtime
 #   runtime   distroless (no shell, no package manager): the Basalt tree, the venv, the health check. No FFmpeg:
 #             Basalt's video input is optional and stays off (see the rootfs stage)
@@ -66,23 +67,55 @@ ENV UV_PYTHON_INSTALL_DIR=/usr/local/python \
 ARG PYTHON_VERSION=3.14.10
 RUN uv python install "${PYTHON_VERSION}"
 
-# Basalt's requirements.txt pins every package exactly. basalt installs those pins (a gh- release: Basalt's own build,
-# Python and packages); newest takes each package's newest release instead (local builds and rel- releases, on another
-# Python anyway), resolved again on the first build of each day (REFRESH, the UTC date from build.sh). Either way the
-# installed versions are recorded in the venv, as requirements.installed.txt.
-COPY requirements.txt /tmp/requirements.txt
+# Basalt's list of the server's packages, staged by build.sh as python/, pins every package exactly. basalt installs
+# those pins (a gh- release: Basalt's own build, Python and packages); newest takes each package's newest release
+# instead (local builds and rel- releases, on another Python anyway), resolved again on the first build of each day
+# (REFRESH, the UTC date from build.sh).
+#
+#   pyproject.toml and uv.lock (Basalt 0.8.0 and later): `basalt serve` first checks that the venv holds exactly what
+#     /opt/basalt/uv.lock pins and does not start otherwise, so the venv is the one `uv sync --locked` makes, as
+#     Basalt's own build makes it (the project's packages, no dependency group; --locked also fails on a uv.lock that
+#     does not match its pyproject.toml). newest resolves the lock again first, for this image's Python alone (one
+#     version of each package; a range of Pythons can give two): the pins go, `uv lock --upgrade` takes the newest
+#     releases, and each package is pinned again in pyproject.toml at the version it got, as Basalt keeps the file
+#     (its tests compare the two). That pyproject.toml and uv.lock go to /opt/basalt-lock, for the runtime stage to
+#     put over the tree's; the directory stays empty otherwise.
+#   requirements.txt (before 0.8.0): newest installs the list without its pins.
+#
+# Either way the installed versions are recorded in the venv, as requirements.installed.txt.
+COPY python/ /opt/basalt/
 ARG PYTHON_PINS=basalt
 ARG REFRESH=unset
-RUN echo "python packages: ${PYTHON_PINS}, refresh ${REFRESH}" \
- && case "${PYTHON_PINS}" in \
-      basalt) cp /tmp/requirements.txt /tmp/requirements.in ;; \
-      newest) sed -E 's/^([A-Za-z0-9._-]+(\[[^]]*\])?)[[:space:]]*==[^;#[:space:]]*/\1/' /tmp/requirements.txt > /tmp/requirements.in ;; \
-      *) echo "PYTHON_PINS must be basalt or newest, not ${PYTHON_PINS}" >&2; exit 1 ;; \
-    esac \
- && uv venv --python "${PYTHON_VERSION}" /opt/basalt/.venv \
- && uv pip install --python /opt/basalt/.venv/bin/python -r /tmp/requirements.in \
- && uv pip freeze --python /opt/basalt/.venv/bin/python > /opt/basalt/.venv/requirements.installed.txt \
- && cat /opt/basalt/.venv/requirements.installed.txt
+RUN set -eu; \
+    echo "python packages: ${PYTHON_PINS}, refresh ${REFRESH}"; \
+    case "${PYTHON_PINS}" in basalt|newest) ;; *) echo "PYTHON_PINS must be basalt or newest, not ${PYTHON_PINS}" >&2; exit 1 ;; esac; \
+    mkdir /opt/basalt-lock; \
+    if [ -f /opt/basalt/uv.lock ]; then \
+        if [ "${PYTHON_PINS}" = newest ]; then \
+            python_minor=$(echo "${PYTHON_VERSION}" | cut -d. -f1,2); \
+            sed -E -i -e 's/^([[:space:]]*"[A-Za-z0-9._-]+(\[[^]]*\])?)[[:space:]]*==[^";[:space:]]*/\1/' \
+                      -e "s/^requires-python[[:space:]]*=.*/requires-python = \"==${python_minor}.*\"/" /opt/basalt/pyproject.toml; \
+            uv lock --project /opt/basalt --upgrade --python "${PYTHON_VERSION}"; \
+            uv export --project /opt/basalt --frozen --all-groups --no-emit-project --no-hashes --no-header --no-annotate \
+                | sed -n -E 's/^([A-Za-z0-9._-]+)==([^ ;]+).*/\1 \2/p' > /tmp/locked.txt; \
+            while read -r name version; do \
+                sed -E -i "s/^([[:space:]]*\"${name//-/[-_.]}(\[[^]]*\])?)([[:space:]]*;[^\"]*)?\"/\1==${version}\3\"/I" /opt/basalt/pyproject.toml; \
+            done < /tmp/locked.txt; \
+            uv lock --project /opt/basalt --python "${PYTHON_VERSION}"; \
+            cp /opt/basalt/pyproject.toml /opt/basalt/uv.lock /opt/basalt-lock/; \
+            cat /opt/basalt/pyproject.toml; \
+        fi; \
+        uv sync --project /opt/basalt --locked --no-default-groups --python "${PYTHON_VERSION}"; \
+    else \
+        case "${PYTHON_PINS}" in \
+          basalt) cp /opt/basalt/requirements.txt /tmp/requirements.in ;; \
+          newest) sed -E 's/^([A-Za-z0-9._-]+(\[[^]]*\])?)[[:space:]]*==[^;#[:space:]]*/\1/' /opt/basalt/requirements.txt > /tmp/requirements.in ;; \
+        esac; \
+        uv venv --python "${PYTHON_VERSION}" /opt/basalt/.venv; \
+        uv pip install --python /opt/basalt/.venv/bin/python -r /tmp/requirements.in; \
+    fi; \
+    uv pip freeze --python /opt/basalt/.venv/bin/python > /opt/basalt/.venv/requirements.installed.txt; \
+    cat /opt/basalt/.venv/requirements.installed.txt
 
 # The uv-managed CPython ships pip (in its own site-packages, and a wheel of it for ensurepip), but nothing here uses
 # it: uv built the venv, the venv has no pip, and the container installs no packages. pip also vendors libraries of
@@ -129,9 +162,16 @@ ARG BUILD_JOBS=
 
 # One RUN for extract, build and staging, so the build tree (GiB of objects and temporaries) never lands in a
 # layer: /out holds exactly what the runtime stage copies. The source build configures and builds as Basalt's
-# release workflow does (Release, no tests, the default target) and packs the tree with Basalt's own
+# release workflow does (Release, no tests, the default target; from 0.8.0 on also without the Python environment
+# Basalt's build would make in the source tree with a uv of its own, which is the pyvenv stage's work here, and
+# without the build's CUDA folder as the programs' RUNPATH; a Basalt before 0.8.0 does not know these two options, and
+# cmake says so in a warning) and packs the tree with Basalt's own
 # tools/package_release.py, so both builds stage the same layout: bin, serve without its tests, three tools, the
 # profiles, draft vocabularies and bench fixtures, docs without its web-only folders, the licences.
+#
+# The CUDA libraries: cuBLAS always (linked by Basalt before 0.8.0; from 0.8.0 on the engine loads it by name on first
+# use). The CUDA runtime only when a program links it: from 0.8.0 on it is inside the programs. (ldd may fail on a
+# file that is no program; a library it leaves out is found missing by the image check at the end.)
 COPY basalt.tar.gz /tmp/basalt.tar.gz
 RUN set -eux; \
     mkdir -p /out/basalt; \
@@ -142,6 +182,8 @@ RUN set -eux; \
         cmake -S /src -B /src/build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=OFF \
+            -DBASALT_PYTHON_ENV=OFF \
+            -DBASALT_CUDA_RUNPATH=OFF \
             -DBASALT_MODELS="${BASALT_MODELS}"; \
         if [ -n "${BUILD_JOBS}" ]; then jobs="-j${BUILD_JOBS}"; else jobs=""; fi; \
         cmake --build /src/build $jobs; \
@@ -157,10 +199,12 @@ RUN set -eux; \
     rm /tmp/basalt.tar.gz; \
     test -x /out/basalt/bin/basalt; \
     mkdir /out/cuda-lib; \
-    cp -L /usr/local/cuda/lib64/libcudart.so.13 \
-          /usr/local/cuda/lib64/libcublas.so.13 \
+    cp -L /usr/local/cuda/lib64/libcublas.so.13 \
           /usr/local/cuda/lib64/libcublasLt.so.13 \
-          /out/cuda-lib/
+          /out/cuda-lib/; \
+    linked=$(for exe in /out/basalt/bin/*; do ldd "$exe" || true; done); \
+    case "$linked" in *libcudart.so.13*) cp -L /usr/local/cuda/lib64/libcudart.so.13 /out/cuda-lib/ ;; esac; \
+    ls -l /out/cuda-lib
 
 # ---------------------------------------------------------------- rootfs stage
 FROM ${DEBIAN_IMAGE} AS rootfs
@@ -171,8 +215,9 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # no shell, no package manager, no other tool, no Debian package beyond those (the API's port is published by podman,
 # no forwarder runs in this image). This stage lays out what it adds besides the copies in the runtime stage: the
 # writable HOME (mode 1777, so the server can run as the host user's id, whatever that id is) and the /models mount
-# point, and the CUDA runtime and cuBLAS the engine links, from the builder's CUDA image, in the multiarch library
-# directory: the dynamic loader searches it by default, and distroless has no ldconfig. The driver's own libraries
+# point, and the CUDA libraries the engine needs (cuBLAS, and the CUDA runtime where it is linked: see the builder
+# stage), from the builder's CUDA image, in the multiarch library directory: the dynamic loader searches it by default,
+# for a linked library and for one loaded by name alike, and distroless has no ldconfig. The driver's own libraries
 # (libcuda and the rest) are not in the image: the NVIDIA CDI device (nvidia.com/gpu=all) mounts the host's at run
 # time. No FFmpeg: Basalt loads it at run time only for its optional video input (without it the server starts with
 # `video off` and refuses a video with the reason).
@@ -203,10 +248,15 @@ ENV PATH=/opt/basalt/bin:/usr/local/bin:/usr/bin:/bin \
 # The Basalt tree (Basalt's release layout). It changes with every Basalt commit, so it comes after the stable
 # layers; it merges into /opt/basalt beside the venv. No shell here: every RUN is in exec form.
 COPY --from=builder /out/basalt/ /opt/basalt/
+# Where the pyvenv stage resolved Basalt's uv.lock again (the newest packages), its pyproject.toml and uv.lock over the
+# tree's: `basalt serve` checks the venv against /opt/basalt/uv.lock. Nothing otherwise (the tree's own are the ones
+# installed, or there is a requirements.txt and no check).
+COPY --from=pyvenv /opt/basalt-lock/ /opt/basalt/
 RUN ["/opt/basalt/.venv/bin/python", "-I", "-m", "compileall", "-q", "/opt/basalt/serve", "/opt/basalt/tools"]
 
-# This image, checked (image-check.py): every library each executable links resolves, the engine starts, and the venv
-# imports every package Basalt lists.
+# This image, checked (image-check.py): every library each executable links resolves, cuBLAS loads by name, the engine
+# starts, and the venv imports every package Basalt lists, at the versions uv.lock pins where Basalt has one (and
+# pyproject.toml pins the same).
 COPY image-check.py /tmp/image-check.py
 RUN ["/opt/basalt/.venv/bin/python", "-I", "/tmp/image-check.py"]
 
@@ -241,16 +291,60 @@ ENTRYPOINT ["basalt"]
 CMD ["serve", "--config", "/models/basalt_config.json", "--host", "0.0.0.0", "--port", "8080", \
      "--totals-file", "/home/basalt/.cache/basalt/basalt_config.totals.json"]
 
+# ---------------------------------------------------------------- testtools stage
+# For the test stage alone (a build of the image skips it): the two programs some of Basalt's server tests start, and
+# skip when they are missing, as they are in the distroless runtime. Node.js runs the console page's scripts: the
+# official build from nodejs.org, verified against the SHASUMS256.txt published beside it; one program, which needs
+# the C and C++ libraries the runtime has and libatomic, which it lacks: Debian's, from the GCC release the runtime's
+# libstdc++ is of (on x86-64; untested elsewhere). openssl makes a throwaway certificate for a TLS test: Debian's
+# program, on the libssl and libcrypto the runtime already has. `openssl req` needs a configuration file, and the
+# runtime has none; in OpenSSL's own place for it the Python under test would read it too, and so run with a
+# configuration the image lacks. So Debian's openssl.cnf sits beside the program, out of that place, and the openssl
+# on the PATH is a few lines that start the program with OPENSSL_CONF set to it.
+FROM ${DEBIAN_IMAGE} AS testtools
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl libatomic1 openssl xz-utils \
+ && rm -rf /var/lib/apt/lists/*
+
+ARG NODE_VERSION=26.15.0
+ARG NODE_TARGET=linux-x64
+RUN set -eux; \
+    node="node-v${NODE_VERSION}-${NODE_TARGET}"; \
+    base="https://nodejs.org/dist/v${NODE_VERSION}"; \
+    curl -fsSL --retry 3 -o "/tmp/$node.tar.xz" "$base/$node.tar.xz"; \
+    curl -fsSL --retry 3 -o /tmp/SHASUMS256.txt "$base/SHASUMS256.txt"; \
+    echo "$(sed -n "s/  $node\.tar\.xz\$//p" /tmp/SHASUMS256.txt)  /tmp/$node.tar.xz" | sha256sum -c -; \
+    tar -xJf "/tmp/$node.tar.xz" -C /tmp "$node/bin/node"; \
+    install -D -m 0755 "/tmp/$node/bin/node" /out/usr/local/bin/node; \
+    ldd /out/usr/local/bin/node; \
+    libdir=$(echo /usr/lib/*-linux-gnu); \
+    install -D -m 0644 "$libdir/libatomic.so.1" "/out$libdir/libatomic.so.1"; \
+    install -D -m 0755 /usr/bin/openssl /out/usr/local/lib/test-openssl/openssl; \
+    install -D -m 0644 /etc/ssl/openssl.cnf /out/usr/local/lib/test-openssl/openssl.cnf; \
+    printf '%s\n' '#!/opt/basalt/.venv/bin/python -I' 'import os, sys' \
+        'os.environ["OPENSSL_CONF"] = "/usr/local/lib/test-openssl/openssl.cnf"' \
+        'os.execv("/usr/local/lib/test-openssl/openssl", ["openssl", *sys.argv[1:]])' > /out/usr/local/bin/openssl; \
+    chmod 0755 /out/usr/local/bin/openssl; \
+    rm -rf /tmp/node-* /tmp/SHASUMS256.txt
+
 # ---------------------------------------------------------------- test stage
 # Not the image: the runtime above plus what Basalt's CI runs its server tests with (pytest, pytest-xdist, and
 # safetensors for its quality-suite tests; .github/workflows/ci.yml: pytest serve/tests -n auto --dist worksteal),
-# installed with the pinned uv into a copy of the venv's layer. release.sh builds it (TARGET=test ./build.sh, as
-# <image>-test) on top of the release image and runs the tests in it; the release image never holds any of it.
+# installed with the pinned uv into a copy of the venv's layer, and the testtools stage's Node.js and openssl, each
+# started once here by name, as the tests find them (openssl also for a certificate, as its test asks), so that one
+# that cannot run fails this build instead of failing or skipping its tests. release.sh
+# builds it (TARGET=test ./build.sh, as <image>-test) on top of the release image and runs the tests in it; the release
+# image never holds any of it.
 FROM runtime AS test
 USER 0:0
 COPY --from=pyvenv /usr/local/bin/uv /usr/local/bin/uv
 ENV UV_NO_CACHE=1
 RUN ["/usr/local/bin/uv", "pip", "install", "--python", "/opt/basalt/.venv/bin/python", "pytest", "pytest-xdist", "safetensors"]
+COPY --from=testtools /out/ /
+RUN ["/opt/basalt/.venv/bin/python", "-I", "-c", "import subprocess; subprocess.run(['node', '--version'], check=True); subprocess.run(['openssl', 'version'], check=True); subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=check', '-addext', 'subjectAltName=DNS:check', '-keyout', '/dev/null', '-out', '/dev/null'], check=True, stderr=subprocess.DEVNULL)"]
 USER 65534:65534
 ENTRYPOINT ["/opt/basalt/.venv/bin/python", "-m", "pytest"]
 CMD ["serve/tests", "-n", "auto", "--dist", "worksteal", "-q", "-p", "no:cacheprovider"]

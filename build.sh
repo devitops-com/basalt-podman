@@ -40,6 +40,8 @@
 #   FORCE=1         build even with uncommitted changes in the checkout — the image still holds HEAD only
 #   TARGET          runtime (default: the image) or test (the image plus Basalt's test tools, tagged <image>-test:<tag>
 #                   only; release.sh builds it to run Basalt's server tests in the image it releases)
+#   NODE_VERSION    the Node.js release in the test image, for the tests that start node (default 26.15.0, from
+#                   nodejs.org; TARGET=test only)
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -58,11 +60,12 @@ else
 fi
 revision=$(git -C "$here" rev-parse HEAD 2>/dev/null || echo unknown)
 
-# The context holds only what the image needs: the Basalt source as basalt.tar.gz, its requirements.txt for the venv
-# stage, the health check and the Containerfile. A private directory per run, so two builds cannot delete each other's
-# context.
+# The context holds only what the image needs: the Basalt source as basalt.tar.gz, Basalt's list of the server's Python
+# packages for the venv stage (python/: pyproject.toml and uv.lock from Basalt 0.8.0 on, requirements.txt before), the
+# health check and the Containerfile. A private directory per run, so two builds cannot delete each other's context.
 ctx=$(mktemp -d "$here/.build-context.XXXXXX")
 trap 'rm -rf "$ctx"' EXIT
+mkdir "$ctx/python"
 
 if [ -n "${BASALT_TARBALL:-}" ]; then
     from=release
@@ -71,12 +74,19 @@ if [ -n "${BASALT_TARBALL:-}" ]; then
         || die "a release build needs CUDA_IMAGE and PYTHON: the CUDA runtime image and Python Basalt's release uses"
     [[ ${BASALT_TARBALL_COMMIT:-} =~ ^[0-9a-f]{10,40}$ ]] || die "BASALT_TARBALL_COMMIT must be the release's commit"
     commit=${BASALT_TARBALL_COMMIT:0:10}
-    # One top directory, basalt-vA.B.C-<platform>; its requirements.txt goes to the venv stage.
-    top=$(tar -tzf "$BASALT_TARBALL" | sed -n 1p); top=${top%%/*}
+    # One top directory, basalt-vA.B.C-<platform>. Its list of the server's Python packages goes to the venv stage:
+    # pyproject.toml and uv.lock (Basalt 0.8.0 and later), or requirements.txt (before).
+    members=$(tar -tzf "$BASALT_TARBALL") || die "cannot read $BASALT_TARBALL"
+    top=${members%%/*}
     [[ $top =~ ^basalt-v([0-9]+\.[0-9]+\.[0-9]+)-linux-(x64|arm64)$ ]] || die "$BASALT_TARBALL is not a Basalt release archive ($top)"
     version=${BASH_REMATCH[1]}
-    tar -xzf "$BASALT_TARBALL" -O "$top/requirements.txt" > "$ctx/requirements.txt" \
-        || die "$BASALT_TARBALL has no requirements.txt"
+    if grep -qxF "$top/uv.lock" <<< "$members"; then python_files=(pyproject.toml uv.lock); else python_files=(requirements.txt); fi
+    # Their content only (-O): whatever kind of file the archive holds under that name, the context gets a plain one
+    # (an empty one for a link, which is refused).
+    for f in "${python_files[@]}"; do
+        tar -xzf "$BASALT_TARBALL" -O "$top/$f" > "$ctx/python/$f" || die "$BASALT_TARBALL has no $f"
+        [ -s "$ctx/python/$f" ] || die "$BASALT_TARBALL: $f is empty or not a plain file"
+    done
     cp "$BASALT_TARBALL" "$ctx/basalt.tar.gz"
     cuda_image=$CUDA_IMAGE
     pins=basalt                                              # Basalt's own pins, as its release has them
@@ -102,8 +112,15 @@ build.sh: none of them: commit or stash, or FORCE=1 to build from HEAD anyway"
     # unchanged commit keeps the compile cached; the checkout's build/ and models/ stay out. The builder stamps the
     # commit passed as BASALT_COMMIT (see its git stand-in).
     git -C "$src" archive --format=tar.gz -o "$ctx/basalt.tar.gz" "$full_commit"
-    git -C "$src" show HEAD:requirements.txt > "$ctx/requirements.txt"
-    pins=newest                                              # each package's newest release (another Python anyway)
+    # HEAD's list of the server's Python packages, as for a release archive: pyproject.toml and uv.lock, or
+    # requirements.txt (before Basalt 0.8.0).
+    if git -C "$src" cat-file -e HEAD:uv.lock 2>/dev/null; then python_files=(pyproject.toml uv.lock); else python_files=(requirements.txt); fi
+    for f in "${python_files[@]}"; do
+        git -C "$src" show "HEAD:$f" > "$ctx/python/$f" || die "$src's HEAD ($commit) has no $f"
+    done
+    # Each package's newest release (another Python anyway). Where Basalt has a uv.lock, the venv stage resolves it
+    # again for them, and the image carries that lock: `basalt serve` starts only with the versions its uv.lock pins.
+    pins=newest
 fi
 install -m 0755 "$here/basalt-health.py" "$ctx/basalt-health"
 cp "$here/image-check.py" "$ctx/image-check.py"
@@ -116,26 +133,29 @@ if [ "${PULL:-never}" = never ]; then
     done
 fi
 
-# The pinned uv release per architecture (the checksum asset ships beside the tarball; the pyvenv stage verifies it).
+# The pinned uv release per architecture (the checksum asset ships beside the tarball; the pyvenv stage verifies it),
+# and the test image's Node.js build.
 case $(uname -m) in
-    x86_64)  uv_target=x86_64-unknown-linux-gnu ;;
-    aarch64) uv_target=aarch64-unknown-linux-gnu ;;   # untested: this image is built and run on x86-64
+    x86_64)  uv_target=x86_64-unknown-linux-gnu;  node_target=linux-x64 ;;
+    aarch64) uv_target=aarch64-unknown-linux-gnu; node_target=linux-arm64 ;;   # untested: this image is built and run on x86-64
     *) die "no pinned uv release for $(uname -m)" ;;
 esac
 
 source_arg=()
 [ -z "${IMAGE_SOURCE:-}" ] || source_arg=(--build-arg "IMAGE_SOURCE=$IMAGE_SOURCE")
 target=${TARGET:-runtime}
+test_args=()                                    # the test stage's own arguments: a build of the image has no use for them
 case $target in
     runtime) tags=(-t "$image:$tag" -t "$image:latest") ;;
-    test)    tags=(-t "$image-test:$tag") ;;
+    test)    tags=(-t "$image-test:$tag")
+             test_args=(--build-arg "NODE_VERSION=${NODE_VERSION:-26.15.0}" --build-arg "NODE_TARGET=$node_target") ;;
     *) die "TARGET must be runtime or test, not $target" ;;
 esac
 # The docker image format: the OCI format ignores the Containerfile's SHELL (bash with pipefail for every RUN).
 podman build \
     --format docker \
     --target "$target" \
-    "${source_arg[@]}" \
+    "${source_arg[@]}" "${test_args[@]}" \
     --pull="${PULL:-never}" \
     --build-arg "BASALT_FROM=$from" \
     --build-arg "CUDA_IMAGE=$cuda_image" \

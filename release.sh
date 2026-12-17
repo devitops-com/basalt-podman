@@ -13,7 +13,8 @@
 #       rel-vX.Y.Z_basalt-<commit>, compiled here by build.sh from the Basalt checkout's HEAD ($BASALT_SRC, default
 #       ~/git/basalt: a clone of a Basalt fork; clean, and pushed to the main of its origin on GitHub), tested (Basalt's
 #       server tests in the image: a failure stops the release), with Debian's newest fixes and each Python package Basalt
-#       lists at its newest release as of now (a fresh refresh, whatever the day's cache holds); pushed to
+#       lists at its newest release as of now (a fresh refresh, whatever the day's cache holds; from Basalt 0.8.0 on
+#       with its uv.lock resolved again for them, which the image carries in place of Basalt's); pushed to
 #       ghcr.io/<owner>/basalt (not attested, :latest untouched), tagged in git (vX.Y.Z too when
 #       new) with the tags pushed, and the local units switched to it. A new vX.Y.Z is tagged on main's HEAD; an
 #       existing one needs HEAD to be that commit. rel- releases keep up with Basalt's main and with security fixes:
@@ -294,9 +295,9 @@ refresh="release-$(date -u +%Y%m%dT%H%M%SZ)"
 VERSION=$tag IMAGE_SOURCE="https://github.com/$gh_repo" REFRESH="$refresh" PULL=newer ./build.sh
 
 # Basalt's server tests as Basalt's CI runs them (pytest with its conftest, -n auto --dist worksteal), in this image:
-# the test stage is the image just built plus pytest and pytest-xdist (the same inputs, so every layer is the image's,
-# which is checked), run against the very checkout it was built from, without network. Nothing is published unless
-# they pass; the test image is removed afterwards.
+# the test stage is the image just built plus pytest, pytest-xdist and the two programs some tests start, Node.js and
+# openssl (the same inputs, so every layer is the image's, which is checked), run against the very checkout it was
+# built from, without network. Nothing is published unless they pass; the test image is removed afterwards.
 scan_dir=$(mktemp -d)
 VERSION=$tag IMAGE_SOURCE="https://github.com/$gh_repo" REFRESH="$refresh" PULL=never TARGET=test ./build.sh \
     > "$scan_dir/test-build.txt" 2>&1 \
@@ -304,8 +305,21 @@ VERSION=$tag IMAGE_SOURCE="https://github.com/$gh_repo" REFRESH="$refresh" PULL=
 release_layers=$(podman image inspect "localhost/basalt:$tag" --format '{{range .RootFS.Layers}}{{.}} {{end}}')
 test_layers=$(podman image inspect "localhost/basalt-test:$tag" --format '{{range .RootFS.Layers}}{{.}} {{end}}')
 [[ $test_layers == "$release_layers"* ]] || die "the test image is not built on the release image: nothing published"
+# From 0.8.0 on Basalt's tests check the venv against the tree's uv.lock, and that lock against its pyproject.toml. The
+# image's venv holds the newest packages and the lock resolved again for them, so the image's two files stand in for
+# the checkout's (copied out of a created, never started container).
+lock_mounts=()
+if git -C "$src" cat-file -e HEAD:uv.lock 2> /dev/null; then
+    ctr=$(podman create "localhost/basalt:$tag") || die "cannot create a container from the image: nothing published"
+    for f in pyproject.toml uv.lock; do
+        podman cp "$ctr:/opt/basalt/$f" - | tar -xO > "$scan_dir/$f" \
+            || { podman rm "$ctr" > /dev/null 2>&1; die "cannot read $f from the image: nothing published"; }
+        lock_mounts+=(-v "$scan_dir/$f:/src/$f:ro")
+    done
+    podman rm "$ctr" > /dev/null
+fi
 echo "testing: Basalt's server tests in the image (pytest -n auto, as Basalt's CI)"
-podman run --rm --network none --userns=keep-id -v "$src:/src:ro" -w /src -e PYTHONDONTWRITEBYTECODE=1 \
+podman run --rm --network none --userns=keep-id -v "$src:/src:ro" "${lock_mounts[@]}" -w /src -e PYTHONDONTWRITEBYTECODE=1 \
     "localhost/basalt-test:$tag" > "$scan_dir/tests.txt" 2>&1 \
     || { tail -30 "$scan_dir/tests.txt" >&2; podman rmi "localhost/basalt-test:$tag" > /dev/null 2>&1 || true
          die "Basalt's server tests fail in the image: nothing published"; }
