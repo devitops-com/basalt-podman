@@ -118,9 +118,9 @@ To work with it from a coding agent, [CLIENTS.md](CLIENTS.md) has the configurat
 the DeepSeek Harness, OpenCode and pi.
 
 Basalt's settings are in `basalt_config.json` in the model folder; restart the service after an edit. The installer
-sets a context of 65,536 tokens and the `nvfp4` KV cache, which fit the smallest supported card, and lets Basalt
-shorten an answer to the room left in the context (`fit-max-tokens`, which coding agents need): a card with more
-memory takes a larger context ([Basalt's configuration reference](https://github.com/jesdga95/basalt/blob/main/docs/configuration/index.md)).
+sets a context of 65,536 tokens and the `nvfp4` KV cache, which fit the smallest supported card, and
+`fit-max-tokens`, with which a request that asks for more room to answer than the context has left gets what is left
+and is not refused: a card with more memory takes a larger context ([Basalt's configuration reference](https://github.com/jesdga95/basalt/blob/main/docs/configuration/index.md)).
 
 ## Everything else
 

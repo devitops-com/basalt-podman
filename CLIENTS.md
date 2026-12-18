@@ -12,9 +12,13 @@ agent's own installation guide and gives the configuration only.
 | [OpenCode](#opencode) | 2.6.3 and 1.19.6 | the OpenAI Chat Completions API | `~/.config/opencode/opencode.json` |
 | [pi](#pi) | 1.10.0 | the OpenAI Chat Completions API | `~/.pi/agent/models.json` |
 
-Tested means: on 18 December 2026 each agent, in the version named and with the configuration shown here, was given a
-task that made it call its file-reading tool, against Basalt 0.8.0 serving Qwen4-35B-A3B (NVFP4), and answered with
-the file's content.
+Tested means two things, both on 18 December 2026, with the agent in the version named and the configuration shown
+here, against Basalt 0.8.0 serving Qwen4-35B-A3B (NVFP4):
+
+- on a server with a context of 524,288 tokens, a task that made the agent call its file-reading tool;
+- on a server as `get.sh` installs it, with 65,536 tokens, the same task, a task that reads three files of 9,900
+  tokens each, and sessions that read seven of them, which is more than the context holds:
+  [what each agent did](#on-the-installers-context-of-65536-tokens).
 
 ## What every agent needs
 
@@ -55,18 +59,24 @@ An agent does not ask the server how long its context is: every configuration be
 be the server's `max_context`. An agent that believes in a longer context does not shorten the conversation in time,
 and Basalt then refuses the request (`request exceeds the context window`).
 
-65,536 tokens are enough to work with, and not much: before your first word an agent sends its own instructions and
-the descriptions of its tools. Measured in the tests above, in tokens: Claude Code 19,400, Codex 9,000, Gemini CLI
-8,300, OpenCode 6,400 (7,300 for OpenCode 1), DeepSeek Harness 6,000, pi 1,400; MCP servers, skills and project
-instructions add to that. Where the card has the memory, raise `max-context` in `basalt_config.json` ([what each model takes](https://github.com/jesdga95/basalt/blob/main/docs/models/index.md)),
-restart the service, and write the new number into the agent's configuration.
+65,536 tokens are enough to work with ([the tests](#on-the-installers-context-of-65536-tokens)), and not much: before
+your first word an agent sends its own instructions and the descriptions of its tools. Measured in the tests above, in
+tokens: Claude Code 19,400, Codex 9,000, Gemini CLI 8,300, OpenCode 6,400 (7,300 for OpenCode 1), DeepSeek Harness
+6,000, pi 1,400; MCP servers, skills and project instructions add to that. Where the card has the memory, raise
+`max-context` in `basalt_config.json`
+([what each model takes](https://github.com/jesdga95/basalt/blob/main/docs/models/index.md)), restart the service,
+and write the new number into the agent's configuration.
 
 ### `fit-max-tokens`
 
-With every request an agent asks for room to answer, and asks for a lot: Claude Code for 32,000 tokens. Basalt refuses
-a request whose prompt and that allowance together do not fit the context (HTTP 400, `prompt (N tokens) + max tokens
-(M) exceeds the context`), where other servers shorten the allowance. On a context of 65,536 tokens that happens
-early: with Claude Code from a prompt of about 33,500 tokens on.
+With every request an agent asks for room to answer, and asks for a lot: Claude Code for 32,000 tokens unless told
+otherwise. Basalt refuses a request whose prompt and that allowance together do not fit the context (HTTP 400,
+`prompt (N tokens) + max tokens (M) exceeds the context`), where other servers shorten the allowance. On a context of
+65,536 tokens that comes early: in the tests a prompt of 39,600 tokens with an allowance of 32,000 was refused.
+
+An agent that knows the context keeps most of its requests inside it, so what the setting catches is the edge: one of
+Claude Code's requests in the tests was 100 tokens over. It also catches every client that sends its usual allowance
+without knowing the context.
 
 `"fit-max-tokens": true` in the model's entry makes Basalt shorten the allowance to the room left. `get.sh` writes it
 into a new `basalt_config.json`. Where yours does not have it (an earlier install, or a config you wrote), add it and
@@ -80,6 +90,23 @@ restart the service:
 ```sh
 systemctl --user restart basalt
 ```
+
+### On the installer's context of 65,536 tokens
+
+What each agent did on a server installed by `get.sh` with its defaults, given seven files of 9,900 tokens each to
+read and name the marker word of, 69,000 tokens in all:
+
+| Agent | All seven in one task | One file a turn, eight turns |
+| --- | --- | --- |
+| Claude Code | completed, compacting on the way | completed |
+| Codex | completed: it read the first file, then only the first line of the others | completed, reading the first line of each |
+| Gemini CLI | failed: it asked for all seven at once, 78,000 tokens in one step | completed, compressing at 48,000 tokens |
+| DeepSeek Harness | completed: one request was refused, then it compacted; with its compaction row, none was refused | not run |
+| OpenCode 2 | completed, compacting on the way | completed, compacting on the way |
+| pi | failed: it asked for all seven at once, 69,000 tokens in one step | completed, compacting on the way |
+
+Every agent that completed named all seven markers at the end. Without `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, Claude Code
+failed the one-task run with `Prompt is too long`.
 
 ## Claude Code
 
@@ -105,6 +132,7 @@ CLAUDE_CONFIG_DIR=~/.claude-basalt claude
     "ANTHROPIC_DEFAULT_OPUS_MODEL": "qwen4",
     "CLAUDE_CODE_SUBAGENT_MODEL": "qwen4",
     "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "65536",
+    "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "8192",
     "API_TIMEOUT_MS": "3600000",
     "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
@@ -124,6 +152,11 @@ CLAUDE_CONFIG_DIR=~/.claude-basalt claude
 - `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is the server's `max_context`. On a context of 100,000 tokens or more, add
   `CLAUDE_CODE_AUTO_COMPACT_WINDOW` a little below it (`"480000"` for a context of 524,288): it sets where Claude Code
   compacts the conversation. Its smallest value is 100,000, so leave it out on a shorter context.
+- `CLAUDE_CODE_MAX_OUTPUT_TOKENS` is the room Claude Code asks for with every request, and it sets that much of the
+  context aside: 32,000 tokens unless told otherwise. On a context of 65,536 that leaves 33,500 for the conversation,
+  19,400 of them taken by Claude Code's own instructions, and a session soon ends with `Prompt is too long`. With
+  `8192`, 57,000 are left, and Claude Code compacts the conversation in time. On a context of 200,000 tokens or more
+  the line can go.
 - `API_TIMEOUT_MS` leaves time for a long prompt to be read. `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` keeps Claude
   Code's pre-release request fields away from Basalt, and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` keeps Claude
   Code off Anthropic's own endpoints.
@@ -221,8 +254,8 @@ gemini
 - `selectedType` keeps Gemini CLI from asking for a Google login.
 - The context: Gemini CLI assumes 1,048,576 tokens and has no setting for it. `compressionThreshold` is the part of
   that figure at which it compresses the conversation. To have it compress when two thirds of Basalt's context are
-  used, set `0.65 × max_context ÷ 1,048,576`: `0.04` for a context of 65,536, `0.32` for 524,288. Gemini CLI accepts
-  the setting; no session here ran long enough to see it compress.
+  used, set `0.65 × max_context ÷ 1,048,576`: `0.04` for a context of 65,536, `0.32` for 524,288. It compresses
+  between your turns, not inside one: a single turn that reads more than the context holds ends with an error.
 - `google_web_search` and `web_fetch` are run by Google's API and do not work through the proxy.
 
 To check, with the proxy running: `gemini -p "Reply with the word ready."`
@@ -259,12 +292,13 @@ Providers for every profile go into the home patch, `~/.dsh/cordis.patch.yml`
 - The second row makes `qwen4` the model of new sessions. The model picker of the web UI changes it as well.
 - The same provider can be made in the web UI instead: Settings → Models → Add model provider → Custom model API,
   with the protocol OpenAI Chat Completions.
-- **On the installer's context of 65,536 tokens the harness does not compact a conversation**: a session works until
-  the conversation fills the context, and Basalt then refuses the next request. The harness starts compacting 65,536
-  tokens before the context is full, counted on top of the room for the answer, and warns where the context leaves
-  nothing for that. Give it a server context of 131,072 tokens or more (`max-context` in `basalt_config.json`, then
-  `contextWindow` here). For the `headless` profile alone, a row in the same file sets a smaller reserve instead; the
-  web UI's agents carry compaction settings of their own, which this row does not reach:
+- The context: on 65,536 tokens the harness does not compact ahead of time. It starts compacting 65,536 tokens before
+  the context is full, counted on top of the room for the answer, and a context that small leaves nothing for that.
+  It gets through all the same: when Basalt refuses a request for want of room, the harness compacts and sends it
+  again. A server context of 131,072 tokens or more (`max-context` in `basalt_config.json`, then `contextWindow`
+  here) lets it compact in time. For the `headless` profile, a row in the same file sets a smaller reserve, and with
+  it the harness compacted in time in the tests; the web UI's agents carry compaction settings of their own, which
+  this row does not reach:
 
   ```yaml
   - id: compaction-basic
@@ -377,6 +411,8 @@ and the model pi starts with into `~/.pi/agent/settings.json` (add the two keys 
   `$` pi takes the text itself for the key.
 - `contextWindow` is the server's `max_context`: pi assumes 128,000 tokens where it is missing.
 - `"reasoning": true` turns pi's thinking levels on for the model (`--thinking high`, `/thinking`).
+- pi compacts between your turns, when fewer than 16,384 tokens of `contextWindow` are free; a single turn that reads
+  more than the context holds is refused by the server, and `pi -p` then prints nothing.
 - Without the settings file: `pi --provider basalt --model qwen4`.
 
 To check: `pi -p "Reply with the word ready."`
@@ -394,8 +430,9 @@ journalctl --user -u basalt -f
 - **HTTP 400, `prompt (N tokens) + max tokens (M) exceeds the context`**: the server's config lacks
   [`fit-max-tokens`](#fit-max-tokens).
 - **HTTP 400, `prompt (N tokens) leaves no room to answer in the context`**: the conversation is longer than the
-  server's context. The agent's context figure is larger than the server's `max_context`, or the agent does not
-  compact: correct the figure, or start a new session.
+  server's context. Either the agent's context figure is larger than the server's `max_context` (correct it), or one
+  step brought in more than the context holds, several large files read at once for example, which no compaction
+  mends: ask for them one at a time, or raise `max-context`.
 - **Connection refused from another machine**: an install with `--publish 127.0.0.1:8080` serves the machine itself
   only.
 - **Requests are refused on a server without a key**: Basalt then accepts only the host names it knows. Use the IP
