@@ -1,0 +1,17 @@
+# The distribution releases install.sh and get.sh are tested on (test/vm.sh, test/run.sh): every release in support of
+# the six supported families whose own podman can be 5.0.0 or newer. One line each, tab-separated:
+#   name	family	the release's cloud image (qcow2, x86-64)
+# The family names the recipe in HOSTS.md that the test runs to install podman. A release goes when its support ends
+# and a new one comes in with a line here; the Fedora image's file name carries a build number, which changes.
+debian13	debian	https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-amd64.qcow2
+ubuntu2404	ubuntu-source	https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-amd64.img
+ubuntu2604	ubuntu	https://cloud-images.ubuntu.com/releases/26.04/release/ubuntu-26.04-server-cloudimg-amd64.img
+ubuntu2610	ubuntu	https://cloud-images.ubuntu.com/releases/stonking/release/ubuntu-26.10-server-cloudimg-amd64.img
+rocky9	rhel	https://dl.rockylinux.org/pub/rocky/9/images/x86_64/Rocky-9-GenericCloud-Base.latest.x86_64.qcow2
+rocky10	rhel	https://dl.rockylinux.org/pub/rocky/10/images/x86_64/Rocky-10-GenericCloud-Base.latest.x86_64.qcow2
+fedora44	fedora	https://dl.fedoraproject.org/pub/fedora/linux/releases/44/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-44-1.7.x86_64.qcow2
+fedora45	fedora	https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2
+leap160	opensuse	https://download.opensuse.org/distribution/leap/16.0/appliances/Leap-16.0-Minimal-VM.x86_64-Cloud.qcow2
+leap161	opensuse	https://download.opensuse.org/distribution/leap/16.1/appliances/Leap-16.1-Minimal-VM.x86_64-Cloud.qcow2
+tumbleweed	opensuse	https://download.opensuse.org/tumbleweed/appliances/openSUSE-Tumbleweed-Minimal-VM.x86_64-Cloud.qcow2
+arch	arch	https://geo.mirror.pkgbuild.com/images/latest/Arch-Linux-x86_64-cloudimg.qcow2

@@ -20,25 +20,22 @@ Hardware:
 
 Software:
 
-- Linux with systemd and a user session (`systemctl --user` works; systemd 254 or newer). Turn linger on so the
-  service starts at boot and not at login: `loginctl enable-linger $USER`.
-- Rootless `podman` with Quadlet (tested with 5.4.2), `curl`, `tar` and the coreutils.
-- The NVIDIA driver of the R580 branch or newer (580.95.05 at least).
-- **GPU access for podman's containers.** The image holds no driver: podman hands the host's GPU and driver libraries
-  to the container through the CDI device `nvidia.com/gpu=all`, and that device has to exist. It comes from the
-  [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html):
-  install it (the `nvidia-container-toolkit` package), then write the CDI specification once, and again after a
-  driver update unless the toolkit's own service refreshes it:
+- Linux on x86-64, in a release its vendor supports, of Debian, Ubuntu, RHEL and its rebuilds (Rocky Linux,
+  AlmaLinux), Fedora, openSUSE or Arch Linux. [HOSTS.md](HOSTS.md#supported-distributions) lists the releases.
+- Three things that root sets up once, each with its steps in [HOSTS.md](HOSTS.md):
+  - **podman** 5.0.0 or newer, from the distribution's packages;
+  - **the GPU for podman's containers**: the NVIDIA driver of the R580 branch or newer (580.95.05 at least), and
+    the NVIDIA Container Toolkit with its CDI specification. The image holds no driver: podman hands the host's GPU
+    and driver libraries to the container through the CDI device `nvidia.com/gpu=all`;
+  - on a distribution with **SELinux** (RHEL and its rebuilds, Fedora, openSUSE), its leave for containers to use
+    devices: `sudo setsebool -P container_use_devices on`.
+- `curl`, `tar`, `gzip` and the coreutils.
 
-  ```sh
-  sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
-  nvidia-ctk cdi list                     # shows nvidia.com/gpu=all
-  ```
-
-  This is the one step that needs root, and the installer does not do it. Without it podman refuses the device
-  (`unresolvable CDI devices nvidia.com/gpu=all`): the installer stops there and says so, before it downloads a model.
-
-Tested on Debian 13 with podman 5.4.2, systemd 257 and an NVIDIA RTX PRO 4000 Blackwell.
+The user who installs needs an account on that machine and nothing more: no `sudo`. The installer checks the three
+things above (podman and SELinux before it downloads anything, the GPU before it downloads a model) and names the
+one that is missing, and does the rest itself: the systemd user units, linger (so that the service starts at boot
+and not at the user's login; `loginctl disable-linger` undoes it) and, with SELinux, the labels of what the service
+mounts.
 
 ## Install
 
@@ -50,14 +47,16 @@ curl -fsSL https://raw.githubusercontent.com/devitops-com/basalt-podman/main/get
 
 Nothing needs answering on the way. `get.sh`:
 
-1. takes the newest release of this repository and pulls its image by digest;
+1. takes the newest release of this repository, checks that this machine's podman and systemd can run its units,
+   and pulls its image by digest;
 2. asks Basalt's own `doctor`, in that image, whether this machine can run it (the driver, a GPU that podman can hand
    to a container), and stops with its findings otherwise, before any large download;
 3. makes the model folder `~/.local/share/basalt`, downloads the model pack from Hugging Face into it (34 GB; an
    interrupted download goes on when the command is run again; the pack is checked against its SHA-256) and writes a
    `basalt_config.json`;
 4. makes an API key in `~/.config/basalt/api-key`;
-5. writes the systemd units and starts the service, which is ready once the model is loaded.
+5. writes the systemd units, has systemd start the service at boot, and starts it: it is ready once the model is
+   loaded.
 
 It installs the release marked **Latest** on the [releases page](https://github.com/devitops-com/basalt-podman/releases):
 Basalt's official release, in an image built and attested on GitHub. The pre-releases listed there are something else:
@@ -124,7 +123,9 @@ and is not refused: a card with more memory takes a larger context ([Basalt's co
 
 ## Everything else
 
+- [HOSTS.md](HOSTS.md): preparing the machine. The supported distributions, podman on each, the GPU for
+  containers, SELinux, the firewall.
 - [CLIENTS.md](CLIENTS.md): how to point a coding agent at the service.
 - [BUILD.md](BUILD.md), the developer documentation: what the installed service consists of (the network, the user,
   the health checks), `install.sh` and its options, building the image yourself, the two kinds of release and where
-  their images, SBOMs and security status are, and the CI.
+  their images, SBOMs and security status are, the CI, and how the installers are tested on each distribution.

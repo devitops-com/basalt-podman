@@ -25,9 +25,11 @@ Timezone=local
 NoNewPrivileges=true
 DropCapability=all
 # The models and the config: read-only, so nothing in the container downloads a model or changes the config.
-Volume=@MODEL_DIR@:/models:ro
+# On a host with SELinux install.sh adds the z option to these mounts: podman then labels their sources for
+# containers, which without the label may read none of them.
+Volume=@MODEL_DIR@:/models:ro@MODEL_LABEL@
 # Engine logs, the conversation disk cache and the token totals.
-Volume=@CACHE_DIR@:/home/basalt/.cache/basalt:rw
+Volume=@CACHE_DIR@:/home/basalt/.cache/basalt:rw@CACHE_LABEL@
 @KEY_VOLUME@
 Exec=serve --config /models/basalt_config.json --host 0.0.0.0 --port 8080 --totals-file /home/basalt/.cache/basalt/basalt_config.totals.json @EXTRA_ARGS@
 # Startup: ready once the model is loaded (basalt-health asks /health), so the start waits for the load (at most
@@ -51,6 +53,8 @@ StopTimeout=100
 [Service]
 Restart=on-failure
 RestartSec=10
+# The back-off: each restart later than the one before, up to 5 minutes apart. systemd 254 and newer; install.sh
+# leaves these two lines out on an older one, which restarts every RestartSec.
 RestartSteps=5
 RestartMaxDelaySec=300
 TimeoutStartSec=600

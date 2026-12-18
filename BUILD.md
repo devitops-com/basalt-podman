@@ -35,8 +35,13 @@ building the image, the two kinds of release and where their images and security
 - **Health** at start `basalt` reports ready once its model has loaded (`basalt-health` on `/health`), so `systemctl
   --user start` waits for the load (up to 10 minutes: 300 checks 2 s apart and `TimeoutStartSec=600`; raise both for a
   slower load). Afterwards a liveness check every 30 s: a server that stops answering
-  for three checks is killed and systemd restarts it. Failed starts are retried every 10 s, backing off to 5 minutes. On
-  stop the engine gets 100 s to write its conversations to the disk cache.
+  for three checks is killed and systemd restarts it. Failed starts are retried every 10 s, backing off to 5 minutes
+  (on a systemd before 254, which has no back-off, every 10 s). On stop the engine gets 100 s to write its
+  conversations to the disk cache.
+- **Boot** the units are the user's own, so `install.sh` turns linger on for the user: systemd then starts the
+  service at boot, without a login (`loginctl disable-linger` undoes it).
+- **SELinux** where it is on, the three mounts carry the `z` option, with which podman labels the model folder, the
+  cache and the API key file for containers; the container stays confined ([HOSTS.md](HOSTS.md#selinux)).
 - **GPU** through the NVIDIA CDI device `nvidia.com/gpu=all` (`nvidia-ctk cdi list`).
 
 ## Prerequisites
@@ -69,10 +74,15 @@ The build host and the run host are usually the same machine.
 - CPU: build time scales with cores and memory; the engine compile is the dominant cost (about 4 minutes on 24 cores
   here).
 
-**Run host**: [README.md, Requirements](README.md#requirements) (the GPU, the driver, GPU access for podman's
-containers, podman and systemd). `install.sh` checks linger and says so; `get.sh` asks Basalt's doctor about the GPU.
+**Run host**: [README.md, Requirements](README.md#requirements) and [HOSTS.md](HOSTS.md) (the GPU, the driver, GPU
+access for podman's containers, podman, SELinux). `install.sh` checks what its units need of the host before it
+writes them (`install.sh --check` does only that, and `get.sh` asks it before it downloads anything), turns linger on
+for the user, and fits the units to the host: the `z` option on the mounts where SELinux is on, no restart back-off
+on a systemd before 254. `get.sh` asks Basalt's doctor about the GPU.
 
-Tested on: Debian 13, podman 5.4.2, systemd 257, an NVIDIA RTX PRO 4000 Blackwell.
+Tested on the releases [HOSTS.md](HOSTS.md#supported-distributions) lists, the way
+[Tests on the supported distributions](#tests-on-the-supported-distributions) describes; the development machine is
+Debian 13 with podman 5.4.2, systemd 257 and an NVIDIA RTX PRO 4000 Blackwell.
 
 ## Use
 
@@ -107,11 +117,12 @@ machine's LAN address (`ip -br addr`) where its host name does not resolve to it
 | `--model-dir DIR` | `~/.local/share/basalt` | mounted read-only at `/models`; must hold `basalt_config.json` ([`get.sh`](README.md#install) makes the folder, with a model and a config) |
 | `--cache-dir DIR` | `~/.cache/basalt` | mounted read-write |
 | `--publish ADDR:PORT` | `0.0.0.0:8080` | `127.0.0.1:8080` for this machine only |
-| `--allowed-host NAME` | `hostname`, `hostname`.local | names clients use for this machine; only checked without an API key (IPs always pass Basalt's Host check) |
+| `--allowed-host NAME` | `uname -n`, `uname -n`.local | names clients use for this machine; only checked without an API key (IPs always pass Basalt's Host check) |
 | `--api-key-file FILE` | none | require the key on FILE's first line on `/v1/*`, `/metrics` and `/api/*` (Basalt takes keys only on its command line) |
 | `--no-api-key` | | remove the saved key: the API is then open to anyone who can reach it |
 | `--image REF` | `localhost/basalt:latest` | the units name its image ID, so a rebuild changes nothing until `install.sh` runs again |
 | `--now` | | recreate the networks, check that `basalt-internal` is internal, (re)start (waits for the model) |
+| `--check` | | check the host (podman 5.0.0 or newer and its Quadlet generator, the systemd user session, the user's subordinate IDs, SELinux's leave for containers to use devices) and change nothing |
 
 Without `--now` the units are rewritten but running services keep their old settings until restarted; the script
 prints the command.
@@ -258,7 +269,7 @@ Two GitHub Actions workflows run on GitHub's own runners:
 
 - **Code scanning** (`.github/workflows/code-scan.yml`): daily (03:17 UTC), on every push to `main` and on pull
   requests. CodeQL (the workflows and the Python scripts), zizmor (workflow security), Hadolint (the Containerfile;
-  `.hadolint.yaml`), ShellCheck (`build.sh`, `get.sh`, `install.sh`, `release.sh`) and Trivy (misconfigurations and secrets in
+  `.hadolint.yaml`), ShellCheck (`build.sh`, `get.sh`, `install.sh`, `release.sh` and the scripts in `test/`) and Trivy (misconfigurations and secrets in
   the repository, `.trivyignore`; on the daily run also the packages of the newest published image, against that day's
   vulnerability data). Results go to the repository's Security tab as code scanning alerts; the jobs fail only when a
   scanner cannot run.
@@ -345,6 +356,87 @@ Actions are pinned to commit SHAs and the tool images to digests; Dependabot pro
 - A gh- release pulls Basalt's CUDA runtime image from Docker Hub anonymously (about 1.6 GiB compressed), which counts
   against Docker Hub's anonymous pull limit for the runner's address.
 - CodeQL's default setup must stay off: it rejects the workflow's own CodeQL analysis.
+
+## Tests on the supported distributions
+
+`install.sh` and `get.sh` are tested on every release that [HOSTS.md](HOSTS.md#supported-distributions) lists, in
+guests of the development machine: one libvirt guest per release, made from the release's cloud image and thrown
+away afterwards. The scripts are in `test/`; `test/matrix.tsv` names the releases.
+
+```sh
+test/run.sh all                 # every release, against the stand-in: no GPU needed, about 10 minutes a release
+test/run.sh fedora45 --keep     # one release; --keep leaves the guest (test/vm.sh ssh fedora45 bpadmin)
+test/gpu.sh rocky9              # one release with this host's GPU handed to the guest: the real image and a model
+test/vm.sh purge                # take away every guest and volume the tests made (all are named bp-*)
+```
+
+They need libvirt with KVM (`virsh`, `virt-install`, membership of the `libvirt` group; no `sudo`), `qemu-img`,
+`cloud-localds`, `jq` and OVMF. `test/vm.sh` says what it makes and where; the downloads go to
+`~/.cache/basalt-podman-test`.
+
+**Against the stand-in** (`test/run.sh`). A guest has no GPU, so the service is installed with two stand-ins: an
+image that is the release image with a stub in place of the `basalt` program (`test/standin/`: the same user, HOME,
+Python and health check; `BASALT_TEST_BASE` names the image it is made from, by default the local build), and a CDI
+specification that names `nvidia.com/gpu=all` as the NVIDIA Container Toolkit's does and hands the container the
+device node `/dev/nvidiactl`, made by hand with no driver behind it. What this tests is everything between the
+distribution and the service: podman, its Quadlet generator, systemd, SELinux, and the two installers; not Basalt,
+and not the NVIDIA driver. In each guest:
+
+1. the test's administrator runs HOSTS.md's recipe for the family, read out of HOSTS.md itself, so the documented
+   commands are the tested ones;
+2. a user without `sudo` runs `get.sh` as README has it, piped into bash. It has to stop while the host is not
+   ready, and say why: first where SELinux keeps containers from devices, then where there is no CDI
+   specification;
+3. the administrator does those two things, and `get.sh` has to install: it downloads a (one megabyte) model pack,
+   writes the config, makes the key, writes the units and starts the service;
+4. the installed service is checked: it runs as the user; the model folder is read-only and the cache writable in
+   the container, and what it writes is the user's own on the host; the device is there and may be opened; the
+   container has no route out, while a container on podman's default network has one; the API wants the key;
+   linger is on; a killed server is restarted; the health check has its timer, passes, and fails for a server that
+   hangs; a second run of `get.sh` starts the service anew and keeps the key and the config, with a key file that
+   only its owner may read and with `*` for the host names; a stop gets the time the server needs, and a start
+   waits for the model;
+5. the guest is rebooted, and the API has to answer again before the service's user has logged in; where SELinux is
+   on, it must have refused the service nothing.
+
+`get.sh` runs unchanged in all of this. A `curl` put before the real one in the guest's `PATH` answers for the three
+things `get.sh` fetches from GitHub (the newest release's name, its `image.txt`, the tag's archive: the working
+tree's `install.sh` and unit templates) and for the pack on Hugging Face (`test/guest.sh`).
+
+**With the card** (`test/gpu.sh`). libvirt hands the host's GPU to one guest (PCI passthrough; nothing on the host
+may use the card meanwhile, so the host's own Basalt is stopped first). In the guest the NVIDIA driver comes from
+NVIDIA's installer and the toolkit from NVIDIA's repository (`test/gpu-guest.sh`, by best effort: these are not
+HOSTS.md's recipes), the model folder is a disk made from one on the host, and `get.sh` installs the newest
+release's own image, with the working tree's `install.sh`. Basalt's doctor has to pass, the model has to answer a
+question through the API, and after a reboot it has to answer again without a login. When the card comes back to
+the host it can have another device name than before (`/dev/dri/card2` for `card1`, while a program of the host
+still holds the old node); the host's CDI specification then names a node that is gone, and the host's own Basalt
+does not start until root has written it again (`sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`, the
+toolkit's `nvidia-cdi-refresh` service, or a reboot). `test/gpu.sh` says so when it sees that.
+
+As run on 2026-12-18, on the development machine (an RTX PRO 4000 Blackwell), each in a guest made for the run:
+
+| Release | podman | systemd | SELinux | Stand-in | With the card |
+| --- | --- | --- | --- | --- | --- |
+| Debian 13 | 5.4.2 | 257 | | 45 of 45 checks | passed, driver 595.71.05 |
+| Ubuntu 24.04.5 | 5.2.5, built from source, with runc | 255 | | 45 of 45 | |
+| Ubuntu 26.04.1 | 5.7.0 | 259 | | 45 of 45 | passed, driver 620.73.04 |
+| Ubuntu 26.10 | 5.8.6 | 261 | | 45 of 45 | |
+| Rocky Linux 9.9 | 5.8.2 | 252 | enforcing | 51 of 51 | passed, driver 595.71.05 |
+| Rocky Linux 10.3 | 6.1.4 | 257 | enforcing | 51 of 51 | |
+| Fedora 44 | 5.8.1 | 259 | enforcing | 51 of 51 | |
+| Fedora 45 | 6.1.3 | 262 | enforcing | 51 of 51 | passed, podman 6.2.1, driver 620.73.04 |
+| openSUSE Leap 16.0 | 5.4.2 | 257 | enforcing | 51 of 51 | passed, driver 595.71.05 |
+| openSUSE Leap 16.1 | 5.8.2 | 257 | enforcing | 51 of 51 | |
+| openSUSE Tumbleweed | 6.2.1 | 262 | enforcing | 51 of 51 | |
+| Arch Linux | 6.2.1 | 262 | | 45 of 45 | passed, driver 620.73.04 |
+
+The six more checks where SELinux is on are its own: that `get.sh` stops, and installs nothing, while containers
+may use no device; that it refuses the home folder as the model folder; that SELinux enforces; that its refusals
+are recorded; and that it refused the service nothing. One run with the card for each family is all the card is
+for: what differs between a family's releases is podman and systemd, which the stand-in tests on each. The
+stand-in runs are of the installers as they are in the commit that added this table; the runs with the card were
+made earlier that day, while the installers were still being changed, the last of them (Arch Linux) with these.
 
 ## Notes
 

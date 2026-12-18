@@ -19,8 +19,8 @@ get.sh: install Basalt as a rootless Podman service (a systemd user service), or
 
 What it does. Nothing needs answering on the way, and what is there already stays:
 
-  1. takes a release of basalt-podman (the newest: Basalt's official release, built on GitHub) and fetches that
-     release's install.sh and unit templates from its tag;
+  1. takes a release of basalt-podman (the newest: Basalt's official release, built on GitHub), fetches that
+     release's install.sh and unit templates from its tag, and has install.sh check this host (podman, systemd);
   2. pulls the release's image by digest, and verifies that the release workflow built it (its build provenance
      attestation) where the GitHub CLI, gh, is installed and logged in; it warns where it cannot;
   3. asks Basalt's own doctor, in that image, whether this machine can run it: the NVIDIA driver, a GPU that podman
@@ -28,7 +28,8 @@ What it does. Nothing needs answering on the way, and what is there already stay
   4. makes the model folder, downloads the model pack from Hugging Face (resumable; checked against its SHA-256) and
      writes a basalt_config.json. A folder that has a basalt_config.json is left as it is: models and config are yours;
   5. on a first install makes an API key; a later run keeps what is installed, the key or none;
-  6. runs the release's install.sh, which writes the Quadlet units and (re)starts the service, waiting for the model.
+  6. runs the release's install.sh, which writes the Quadlet units, has systemd start the service at boot (linger)
+     and (re)starts it, waiting for the model.
 
 Options. One not given keeps what the last install used (install.sh saves them), else the default:
 
@@ -50,8 +51,9 @@ Options. One not given keeps what the last install used (install.sh saves them),
   --dry-run            say what would be done and change nothing (the release is looked up; nothing else is fetched)
   -h, --help           this text
 
-Needs: Linux on x86-64, podman, a systemd user session, curl, tar and the coreutils, and an NVIDIA Blackwell GPU set
-up for podman's containers (README.md, Requirements).
+Needs: Linux on x86-64 with systemd, podman 5.0.0 or newer, curl, tar, gzip and the coreutils, and an NVIDIA
+Blackwell GPU set up for podman's containers. HOSTS.md says how to get there on Debian, Ubuntu, RHEL and its
+rebuilds, Fedora, openSUSE and Arch Linux; the rest (the user's systemd setup) this script does.
 
 On trust. get.sh, install.sh and the unit templates come from the repository over HTTPS, and are trusted as get.sh
 itself is. The image is named by the release, by digest, and must be the repository owner's; its build provenance is
@@ -84,6 +86,23 @@ hf() {                                          # curl for Hugging Face, with th
 basalt() {
     podman run --rm --network none --userns=keep-id --user "$(id -u):$(id -g)" \
         --cap-drop=all --security-opt no-new-privileges "$@" < /dev/null
+}
+# The model folder as a mount: read-only, and on a host with SELinux with the z option, as install.sh gives it to the
+# unit. podman then labels the folder for containers, which takes a folder that is the user's own and can be written
+# to; another one (a read-only or shared file system, somebody else's folder) has to carry the label already.
+models_mount() {
+    local label=''
+    if [ -e /sys/fs/selinux/enforce ]; then
+        if [ -O "$model_dir" ] && [ -w "$model_dir" ]; then
+            label=,z
+        else
+            case $(stat -c %C "$model_dir" 2> /dev/null) in
+                *:container_file_t:*|*:container_ro_file_t:*) ;;
+                *) die "SELinux: the model folder $model_dir is not labelled for containers, and is not yours to label ($hosts_doc#selinux)" ;;
+            esac
+        fi
+    fi
+    printf '%s:/models:ro%s' "$model_dir" "$label"
 }
 
 # One file of the pack into $model_dir: resumable, as FILE.part, checked against the size and the SHA-256 Hugging Face
@@ -134,6 +153,7 @@ main() {
     repo=${BASALT_PODMAN_REPO:-devitops-com/basalt-podman}
     [[ $repo =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die "BASALT_PODMAN_REPO '$repo' is not OWNER/REPOSITORY"
     owner=${repo%%/*}
+    hosts_doc=https://github.com/$repo/blob/main/HOSTS.md      # not local: die's messages name it
     config_home=${XDG_CONFIG_HOME:-$HOME/.config}
     data_home=${XDG_DATA_HOME:-$HOME/.local/share}
     conf=$config_home/basalt-podman/install.conf
@@ -171,14 +191,19 @@ main() {
     [ -z "$key_file" ] || [ -z "$no_key" ] || die "--api-key-file and --no-api-key exclude each other"
     [ -z "$key_file" ] || [ -s "$key_file" ] || die "--api-key-file $key_file: no such file, or an empty one"
 
-    local tool
-    for tool in podman curl tar sed sha256sum df stat realpath systemctl; do
-        command -v "$tool" > /dev/null || die "needs $tool"
+    local tool podman_version
+    [ "$(uname -m)" = x86_64 ] || die "the releases' images are built for x86-64, and this machine is $(uname -m)"
+    for tool in podman curl tar gzip sed find sha256sum df stat realpath systemctl; do
+        command -v "$tool" > /dev/null || die "needs $tool ($hosts_doc)"
     done
     [ "$(id -u)" -ne 0 ] || die "run it as the user the service is to run as, not as root: the service is rootless"
+    podman_version=$(podman --version) || die "podman does not run (podman --version fails)"
+    [[ $podman_version =~ ([0-9]+)\.[0-9]+\.[0-9]+ ]] || die "cannot read podman's version from '$podman_version'"
+    [ "${BASH_REMATCH[1]}" -ge 5 ] \
+        || die "podman ${BASH_REMATCH[0]} is too old: the units take podman 5.0.0 or newer ($hosts_doc#a-podman-older-than-500)"
     systemctl --user show-environment > /dev/null 2>&1 \
         || die "no systemd user session here (systemctl --user fails): log in as the user itself, not through su or sudo"
-    export USER=${USER:-$(id -un)}                  # install.sh asks loginctl about $USER
+    export USER=${USER:-$(id -un)}                  # the install.sh of an older release asks loginctl about $USER
 
     # The last install's options (install.sh saves them): its model folder stays unless another is named here.
     local saved_model_dir='' saved_key_file='' k v
@@ -192,6 +217,16 @@ main() {
     case $model_dir in
         *[%\$:[:space:]]*) die "--model-dir '$model_dir': a path with ':', '%', '\$' or whitespace cannot be mounted" ;;
     esac
+    # On a host with SELinux podman labels the model folder for containers, with all that is in it (models_mount):
+    # not the home folder, then, nor a folder that holds it. Said here, before anything is downloaded or labelled.
+    if [ -e /sys/fs/selinux/enforce ]; then
+        local folder
+        folder=$(realpath -m "$model_dir")
+        folder=${folder%/}                          # "/" becomes "", and the pattern below "/*": every folder's parent
+        case $(realpath -m "$HOME")/ in
+            "$folder"/*) die "SELinux: the model folder $model_dir is your home folder, or holds it, and would be labelled for containers with all that is in it: give the models a folder of their own" ;;
+        esac
+    fi
     progress=(--progress-bar); [ -t 2 ] || progress=(-sS)       # a bar on a terminal, errors only in a log
 
     # ---- 1. the release, its install.sh and unit templates -----------------------------------------------------------
@@ -247,6 +282,11 @@ main() {
     chmod 0755 "$scripts.new/install.sh"
     rm -rf "$scripts"
     mv "$scripts.new" "$scripts"
+    # The host, before anything large is downloaded: install.sh knows what its units need of podman and systemd. (A
+    # release from before it had this check installs without it.)
+    if grep -q -- '--check)' "$scripts/install.sh"; then
+        "$scripts/install.sh" --check < /dev/null || die "this host cannot run the service yet (the line above says why): nothing is installed"
+    fi
 
     # ---- 2. the image ------------------------------------------------------------------------------------------------
     if podman image exists "$image"; then
@@ -278,14 +318,14 @@ main() {
             *"CDI devices"*)
                 echo "get.sh: podman cannot hand the GPU to a container: the NVIDIA Container Toolkit's CDI specification is" >&2
                 echo "get.sh: missing. Install the toolkit, then: sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml" >&2
-                echo "get.sh: (https://github.com/$repo#requirements)" >&2 ;;
+                echo "get.sh: ($hosts_doc#the-gpu-for-containers)" >&2 ;;
         esac
         die "this machine cannot run Basalt $basalt_version yet (the lines above say why): nothing is installed"
     fi
     printf '  %s\n' "${report//$'\n'/$'\n'  }"
 
     # ---- 4. the model folder, the pack, basalt_config.json -----------------------------------------------------------
-    local prefix part next code model_alias tmp_config
+    local prefix part next code model_alias tmp_config models
     if [ -f "$config" ]; then
         say "$model_dir has a basalt_config.json: the folder, its models and the config stay as they are"
         [ -z "$model_options" ] \
@@ -327,14 +367,16 @@ main() {
 }
 EOF
         chmod 0644 "$tmp_config"
-        basalt -v "$model_dir:/models:ro" "$image" config check "/models/$(basename "$tmp_config")" \
+        models=$(models_mount)
+        basalt -v "$models" "$image" config check "/models/$(basename "$tmp_config")" \
             || die "Basalt's config check refuses the basalt_config.json written for $pack_file (the lines above): nothing is installed"
         mv "$tmp_config" "$config"
         trap - EXIT
         say "wrote $config: $pack_file as '$model_alias', $max_context tokens of context, $kv KV"
     fi
     # The whole of it once more, as the service will see it: the config, the model files it names, the GPU.
-    if ! report=$(basalt --device nvidia.com/gpu=all -v "$model_dir:/models:ro" "$image" doctor --config /models/basalt_config.json 2>&1); then
+    models=$(models_mount)
+    if ! report=$(basalt --device nvidia.com/gpu=all -v "$models" "$image" doctor --config /models/basalt_config.json 2>&1); then
         echo "$report" >&2
         die "Basalt's doctor has a problem with $config or the models it names (the lines above): nothing is installed"
     fi

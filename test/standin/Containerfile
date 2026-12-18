@@ -1,0 +1,7 @@
+# The stand-in image of test/run.sh: Basalt's image as it is (its user, its HOME, its venv's Python, basalt-health,
+# no shell), with a stub in place of the `basalt` program, so that the service can be installed and started in a
+# guest that has no GPU. BASE is the image the stand-in stands in for: a release's, by digest.
+ARG BASE
+FROM ${BASE}
+COPY standin.py /usr/local/bin/basalt-standin
+ENTRYPOINT ["/opt/basalt/.venv/bin/python", "-I", "/usr/local/bin/basalt-standin"]
