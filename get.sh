@@ -317,9 +317,12 @@ main() {
 // Every setting: https://github.com/jesdga95/basalt/blob/$basalt_version/docs/configuration/index.md
 // The container mounts this folder read-only at /models, and the unit's command line sets the address and the port.
 // max-context and kv are set for the smallest supported card: one with more memory takes a larger context.
+// fit-max-tokens: a request that asks for more room to answer than the context has left gets what is left, and is
+// not refused. Coding agents ask for a fixed, large allowance with every request (CLIENTS.md in basalt-podman).
 {
   "version": 2,
-  "models": [{ "model": "$pack_file", "alias": "$model_alias", "gpu": "0", "max-context": $max_context, "kv": "$kv" }],
+  "models": [{ "model": "$pack_file", "alias": "$model_alias", "gpu": "0", "max-context": $max_context, "kv": "$kv",
+               "fit-max-tokens": true }],
   "server": { "port": 8080 }
 }
 EOF

@@ -1,0 +1,402 @@
+# basalt-podman: connecting coding agents
+
+How to point a coding agent at the Basalt service that [README.md](README.md) installs. Each section links to the
+agent's own installation guide and gives the configuration only.
+
+| Agent | Tested with | Reaches Basalt through | Its configuration |
+| --- | --- | --- | --- |
+| [Claude Code](#claude-code) | 2.1.352 | the Anthropic Messages API | `settings.json` in a config folder of its own |
+| [Codex](#codex) | 0.179.0 | the OpenAI Responses API | `~/.codex/basalt.config.toml` |
+| [Gemini CLI](#gemini-cli) | 0.74.1 | a LiteLLM proxy on the agent's machine (Gemini CLI speaks Google's protocol only) | `~/.gemini/settings.json` and the proxy's config |
+| [DeepSeek Harness](#deepseek-harness) | 0.3.0-rc.4 | the OpenAI Chat Completions API | `~/.dsh/cordis.patch.yml` |
+| [OpenCode](#opencode) | 2.6.3 and 1.19.6 | the OpenAI Chat Completions API | `~/.config/opencode/opencode.json` |
+| [pi](#pi) | 1.10.0 | the OpenAI Chat Completions API | `~/.pi/agent/models.json` |
+
+Tested means: on 18 December 2026 each agent, in the version named and with the configuration shown here, was given a
+task that made it call its file-reading tool, against Basalt 0.8.0 serving Qwen4-35B-A3B (NVFP4), and answered with
+the file's content.
+
+## What every agent needs
+
+Four facts about the server, which `/health` and the key file give:
+
+```sh
+curl -s http://<address>:8080/health
+# {"status": "ok", "max_context": 65536, "model": "qwen4", ..., "api_key": true, "loaded": true, ...}
+```
+
+- **The address**: `http://<address>:8080`, with `127.0.0.1` on the server itself. OpenAI-style agents take it with
+  `/v1` at the end; Claude Code takes it without.
+- **The API key**: the first line of `~/.config/basalt/api-key` on the server.
+- **The model's name**: `qwen4`, the `model` of `/health` (the `alias` in `basalt_config.json`).
+- **The context**: the `max_context` of `/health`, in tokens: 65,536 as the installer sets it up.
+
+### The key
+
+The configurations below read the key from `~/.config/basalt/api-key` where the agent can read a file, and from the
+environment variable `BASALT_API_KEY` where it cannot. For those, set the variable where your shell starts
+(`~/.bashrc`, `~/.profile`):
+
+```sh
+export BASALT_API_KEY="$(head -1 ~/.config/basalt/api-key)"
+```
+
+Every program started from that shell then has the key in its environment. To give it to the agent alone, put it in
+front of the command instead: `BASALT_API_KEY="$(head -1 ~/.config/basalt/api-key)" codex --profile basalt`. Where the
+file is missing the variable is empty, and the server answers 401.
+
+An agent on another machine needs the key there: copy the file to the same path on that machine and make it private
+(`chmod 600`). The API is plain HTTP, so the key and every prompt cross the network unencrypted
+([README.md](README.md#use)).
+
+### The context
+
+An agent does not ask the server how long its context is: every configuration below carries the number, and it has to
+be the server's `max_context`. An agent that believes in a longer context does not shorten the conversation in time,
+and Basalt then refuses the request (`request exceeds the context window`).
+
+65,536 tokens are enough to work with, and not much: before your first word an agent sends its own instructions and
+the descriptions of its tools. Measured in the tests above, in tokens: Claude Code 19,400, Codex 9,000, Gemini CLI
+8,300, OpenCode 6,400 (7,300 for OpenCode 1), DeepSeek Harness 6,000, pi 1,400; MCP servers, skills and project
+instructions add to that. Where the card has the memory, raise `max-context` in `basalt_config.json` ([what each model takes](https://github.com/jesdga95/basalt/blob/main/docs/models/index.md)),
+restart the service, and write the new number into the agent's configuration.
+
+### `fit-max-tokens`
+
+With every request an agent asks for room to answer, and asks for a lot: Claude Code for 32,000 tokens. Basalt refuses
+a request whose prompt and that allowance together do not fit the context (HTTP 400, `prompt (N tokens) + max tokens
+(M) exceeds the context`), where other servers shorten the allowance. On a context of 65,536 tokens that happens
+early: with Claude Code from a prompt of about 33,500 tokens on.
+
+`"fit-max-tokens": true` in the model's entry makes Basalt shorten the allowance to the room left. `get.sh` writes it
+into a new `basalt_config.json`. Where yours does not have it (an earlier install, or a config you wrote), add it and
+restart the service:
+
+```json
+"models": [{ "model": "Qwen4-35B-A3B-NVFP4.basalt", "alias": "qwen4", "gpu": "0", "max-context": 65536, "kv": "nvfp4",
+             "fit-max-tokens": true }],
+```
+
+```sh
+systemctl --user restart basalt
+```
+
+## Claude Code
+
+Installation: [code.claude.com/docs/en/setup](https://code.claude.com/docs/en/setup).
+
+Give Claude Code a config folder of its own for Basalt, which keeps this setup apart from `~/.claude` and its
+Anthropic login, and start it with `CLAUDE_CONFIG_DIR` pointing there:
+
+```sh
+mkdir -p ~/.claude-basalt
+$EDITOR ~/.claude-basalt/settings.json
+CLAUDE_CONFIG_DIR=~/.claude-basalt claude
+```
+
+```json
+{
+  "apiKeyHelper": "head -1 ~/.config/basalt/api-key",
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://<address>:8080",
+    "ANTHROPIC_MODEL": "qwen4",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "qwen4",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "qwen4",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "qwen4",
+    "CLAUDE_CODE_SUBAGENT_MODEL": "qwen4",
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "65536",
+    "API_TIMEOUT_MS": "3600000",
+    "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+  }
+}
+```
+
+- `ANTHROPIC_BASE_URL` carries no `/v1`: Claude Code adds `/v1/messages` itself.
+- `apiKeyHelper` is a command that prints the key. The other way is `"ANTHROPIC_AUTH_TOKEN": "<the key>"` in the `env`
+  block; make `settings.json` private then (`chmod 600`). A server installed with `--no-api-key` still needs that
+  line, with any value: Claude Code takes a base URL alone as no credential and asks you to log in. Basalt then
+  checks the `Host` header instead, so reach it by IP address or install with `--allowed-host` for the names clients
+  use.
+- The model names: map every tier (main, haiku for Claude Code's background calls, sonnet, opus, subagents) to
+  `qwen4`. With one model loaded Basalt answers under any name, but Claude Code applies behaviour of its own to
+  `claude-*` names, and `CLAUDE_CODE_MAX_CONTEXT_TOKENS` applies to names it does not know.
+- `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is the server's `max_context`. On a context of 100,000 tokens or more, add
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW` a little below it (`"480000"` for a context of 524,288): it sets where Claude Code
+  compacts the conversation. Its smallest value is 100,000, so leave it out on a shorter context.
+- `API_TIMEOUT_MS` leaves time for a long prompt to be read. `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` keeps Claude
+  Code's pre-release request fields away from Basalt, and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` keeps Claude
+  Code off Anthropic's own endpoints.
+
+To check: `CLAUDE_CONFIG_DIR=~/.claude-basalt claude -p "Reply with the word ready."`
+
+## Codex
+
+Installation: [learn.chatgpt.com/docs/codex/cli](https://learn.chatgpt.com/docs/codex/cli).
+
+A profile keeps Basalt apart from your OpenAI setup: Codex 0.134 and later reads `~/.codex/<name>.config.toml` on
+top of `config.toml` when started with `--profile <name>`. Write `~/.codex/basalt.config.toml`:
+
+```toml
+model = "qwen4"
+model_provider = "basalt"
+model_context_window = 65536
+web_search = "disabled"
+
+[model_providers.basalt]
+name = "Basalt"
+base_url = "http://<address>:8080/v1"
+env_key = "BASALT_API_KEY"
+wire_api = "responses"
+```
+
+```sh
+codex --profile basalt
+```
+
+- `env_key` names the variable that holds the key ([the key](#the-key)); `codex login` is not needed.
+- `wire_api`: Codex speaks the Responses API only (the Chat Completions option went with 0.95), and Basalt serves it.
+- `model_context_window` is the server's `max_context`. Codex does not know `qwen4`, says so at every start (`Model
+  metadata for qwen4 not found`), and would otherwise assume 272,000 tokens.
+- `web_search` is a tool OpenAI's servers run; Basalt has none.
+- `model_reasoning_effort = "high"` among the top lines asks the model to think at that level; without it Codex names
+  none for a model it does not know.
+- To use Basalt without `--profile`, put the same lines into `~/.codex/config.toml`, the first four above every
+  `[table]`.
+
+To check: `codex exec --profile basalt --skip-git-repo-check "Reply with the word ready."`
+
+## Gemini CLI
+
+Installation: [geminicli.com/docs/get-started/installation](https://geminicli.com/docs/get-started/installation/).
+Read the status note at the top of [its README](https://github.com/google-gemini/gemini-cli#readme) first: since June
+2026 Google maintains Gemini CLI for its enterprise Code Assist licences and sends everyone else to its Antigravity
+CLI.
+
+Gemini CLI speaks Google's Gemini protocol and nothing else, and Basalt does not serve that. It works through a
+translating proxy on the agent's machine: [LiteLLM](https://docs.litellm.ai/docs/proxy/quick_start), which takes
+Gemini CLI's requests and sends them to Basalt as OpenAI ones (tested with LiteLLM 1.114.1;
+[LiteLLM's own guide](https://docs.litellm.ai/docs/tutorials/litellm_gemini_cli)).
+
+The proxy's config, `litellm-basalt.yaml`:
+
+```yaml
+model_list:
+  - model_name: "*"
+    litellm_params:
+      model: openai/qwen4
+      api_base: http://<address>:8080/v1
+      api_key: os.environ/BASALT_API_KEY
+litellm_settings:
+  drop_params: true
+```
+
+The proxy reads Basalt's key from `BASALT_API_KEY` ([the key](#the-key)), which therefore has to be set in the shell
+that starts it, and it wants a key of its own, which Gemini CLI then sends. Choose one, and start the proxy:
+
+```sh
+export BASALT_API_KEY="$(head -1 ~/.config/basalt/api-key)"
+export LITELLM_MASTER_KEY=sk-<anything of your own>
+litellm --config litellm-basalt.yaml --host 127.0.0.1 --port 4000
+```
+
+Gemini CLI's side is `~/.gemini/settings.json` and two variables:
+
+```json
+{
+  "security": { "auth": { "selectedType": "gemini-api-key" } },
+  "privacy": { "usageStatisticsEnabled": false },
+  "model": { "compressionThreshold": 0.04 }
+}
+```
+
+```sh
+export GOOGLE_GEMINI_BASE_URL=http://localhost:4000
+export GEMINI_API_KEY="$LITELLM_MASTER_KEY"
+gemini
+```
+
+- `model_name: "*"`: Gemini CLI asks for several Gemini models in one session (a pro, a flash and a flash-lite one),
+  and every name goes to `qwen4`.
+- `selectedType` keeps Gemini CLI from asking for a Google login.
+- The context: Gemini CLI assumes 1,048,576 tokens and has no setting for it. `compressionThreshold` is the part of
+  that figure at which it compresses the conversation. To have it compress when two thirds of Basalt's context are
+  used, set `0.65 × max_context ÷ 1,048,576`: `0.04` for a context of 65,536, `0.32` for 524,288. Gemini CLI accepts
+  the setting; no session here ran long enough to see it compress.
+- `google_web_search` and `web_fetch` are run by Google's API and do not work through the proxy.
+
+To check, with the proxy running: `gemini -p "Reply with the word ready."`
+
+## DeepSeek Harness
+
+Installation: [github.com/deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness#run). It is a
+developer preview, and its configuration format may change between releases.
+
+Providers for every profile go into the home patch, `~/.dsh/cordis.patch.yml`
+([its provider guide](https://deepseek-harness.github.io/deepseek-harness/en/guide/providers)):
+
+```yaml
+- insert:
+    - id: llm-pi-ai-basalt
+      name: '@deepseek-ai/dsh-llm-pi-ai/provider'
+      config:
+        provider: basalt
+        displayName: Basalt
+        apiKeyEnv: BASALT_API_KEY
+        api: openai-completions
+        baseURL: http://<address>:8080/v1
+        models:
+          - id: qwen4
+            contextWindow: 65536
+            maxTokens: 16384
+- id: agent-default-model
+  config:
+    provider: basalt
+    model: qwen4
+```
+
+- `apiKeyEnv` names the variable that holds the key ([the key](#the-key)), never the key itself.
+- The second row makes `qwen4` the model of new sessions. The model picker of the web UI changes it as well.
+- The same provider can be made in the web UI instead: Settings → Models → Add model provider → Custom model API,
+  with the protocol OpenAI Chat Completions.
+- **On the installer's context of 65,536 tokens the harness does not compact a conversation**: a session works until
+  the conversation fills the context, and Basalt then refuses the next request. The harness starts compacting 65,536
+  tokens before the context is full, counted on top of the room for the answer, and warns where the context leaves
+  nothing for that. Give it a server context of 131,072 tokens or more (`max-context` in `basalt_config.json`, then
+  `contextWindow` here). For the `headless` profile alone, a row in the same file sets a smaller reserve instead; the
+  web UI's agents carry compaction settings of their own, which this row does not reach:
+
+  ```yaml
+  - id: compaction-basic
+    config:
+      modelPolicies:
+        - provider: basalt
+          model: qwen4
+          headroomTokens: 8192
+  ```
+
+To check: `dsh --profile headless "Reply with the word ready."`, and `dsh --profile web --dump-config` prints the
+configuration as the harness composes it, the two rows included.
+
+## OpenCode
+
+Installation: [opencode.ai/docs](https://opencode.ai/docs) (OpenCode 2, the package `@opencode/cli`);
+[opencode.ai/v1/docs](https://opencode.ai/v1/docs) for OpenCode 1 (`opencode-ai`).
+
+OpenCode 2, in `~/.config/opencode/opencode.json`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "basalt/qwen4",
+  "providers": {
+    "basalt": {
+      "name": "Basalt",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://<address>:8080/v1",
+        "apiKey": "{file:~/.config/basalt/api-key}"
+      },
+      "models": {
+        "qwen4": {
+          "name": "Qwen4-35B-A3B",
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+          "limit": { "context": 65536, "output": 16384 }
+        }
+      }
+    }
+  },
+  "agents": { "title": { "model": "basalt/qwen4" } }
+}
+```
+
+OpenCode 1 reads the same file in its older form (OpenCode 2 reads this form too):
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "basalt/qwen4",
+  "small_model": "basalt/qwen4",
+  "provider": {
+    "basalt": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Basalt",
+      "options": {
+        "baseURL": "http://<address>:8080/v1",
+        "apiKey": "{file:~/.config/basalt/api-key}"
+      },
+      "models": {
+        "qwen4": {
+          "name": "Qwen4-35B-A3B",
+          "limit": { "context": 65536, "output": 16384 }
+        }
+      }
+    }
+  }
+}
+```
+
+- `{file:...}` reads the key from the file. `{env:BASALT_API_KEY}` works as well, but OpenCode 2 runs a background
+  service that does not see what a shell exported after the service started.
+- `limit.context` is the server's `max_context`, and it has to be there: OpenCode 2 assumes 200,000 tokens for a
+  model it does not know, and OpenCode 1 does not compact at all without it.
+- `agents.title.model` (`small_model` in OpenCode 1) keeps the call that names a session on Basalt.
+- `model` makes `basalt/qwen4` the model OpenCode starts with.
+
+To check: `opencode run "Reply with the word ready."`
+
+## pi
+
+Installation: [docs.pi.dev/latest/quickstart](https://docs.pi.dev/latest/quickstart) (the package is
+`@earendil-works/pi-coding-agent` now; `@mariozechner/pi-coding-agent` is its old name).
+
+The provider goes into `~/.pi/agent/models.json` ([pi's guide to it](https://docs.pi.dev/latest/models)):
+
+```json
+{
+  "providers": {
+    "basalt": {
+      "baseUrl": "http://<address>:8080/v1",
+      "api": "openai-completions",
+      "apiKey": "!head -1 ~/.config/basalt/api-key",
+      "models": [
+        { "id": "qwen4", "name": "Qwen4-35B-A3B", "reasoning": true, "contextWindow": 65536, "maxTokens": 16384 }
+      ]
+    }
+  }
+}
+```
+
+and the model pi starts with into `~/.pi/agent/settings.json` (add the two keys to what is there):
+
+```json
+{ "defaultProvider": "basalt", "defaultModel": "qwen4" }
+```
+
+- `apiKey`: a leading `!` runs the command and takes its output. `"$BASALT_API_KEY"` reads the variable; without the
+  `$` pi takes the text itself for the key.
+- `contextWindow` is the server's `max_context`: pi assumes 128,000 tokens where it is missing.
+- `"reasoning": true` turns pi's thinking levels on for the model (`--thinking high`, `/thinking`).
+- Without the settings file: `pi --provider basalt --model qwen4`.
+
+To check: `pi -p "Reply with the word ready."`
+
+## When it does not work
+
+The server's console shows every request as it ends, with the size of its prompt in tokens (`pp=`):
+
+```sh
+journalctl --user -u basalt -f
+```
+
+- **HTTP 401**: the key. The `curl` line of [README.md](README.md#use), run on the agent's machine with the address
+  and the key the agent has, shows whether it is the key or the agent's configuration.
+- **HTTP 400, `prompt (N tokens) + max tokens (M) exceeds the context`**: the server's config lacks
+  [`fit-max-tokens`](#fit-max-tokens).
+- **HTTP 400, `prompt (N tokens) leaves no room to answer in the context`**: the conversation is longer than the
+  server's context. The agent's context figure is larger than the server's `max_context`, or the agent does not
+  compact: correct the figure, or start a new session.
+- **Connection refused from another machine**: an install with `--publish 127.0.0.1:8080` serves the machine itself
+  only.
+- **Requests are refused on a server without a key**: Basalt then accepts only the host names it knows. Use the IP
+  address, or install with `--allowed-host NAME`.

@@ -2,8 +2,8 @@
 
 The developer documentation. [README.md](README.md) is the user's side: what this is, what a machine needs to run it,
 and the one command that installs it. Here: what the installed service consists of, `install.sh` and its options,
-building the image, the two kinds of release and where their images and security status are, the CI, and notes for
-clients such as Claude Code.
+building the image, the two kinds of release and where their images and security status are, and the CI.
+[CLIENTS.md](CLIENTS.md) is for whoever uses the service: how to point a coding agent at it.
 
 ## What is installed
 
@@ -345,53 +345,6 @@ Actions are pinned to commit SHAs and the tool images to digests; Dependabot pro
 - A gh- release pulls Basalt's CUDA runtime image from Docker Hub anonymously (about 1.6 GiB compressed), which counts
   against Docker Hub's anonymous pull limit for the runner's address.
 - CodeQL's default setup must stay off: it rejects the workflow's own CodeQL analysis.
-
-## Claude Code
-
-Give Claude Code its own config directory and a `settings.json` whose `env` block carries the connection and the
-model names, then start it with `CLAUDE_CONFIG_DIR` pointing there:
-
-```sh
-mkdir -p ~/.claude-basalt        # any directory name; it holds this setup apart from ~/.claude
-$EDITOR ~/.claude-basalt/settings.json
-CLAUDE_CONFIG_DIR=$HOME/.claude-basalt claude
-```
-
-```json
-{
-  "env": {
-    "ANTHROPIC_BASE_URL": "http://<address>:8080",
-    "ANTHROPIC_AUTH_TOKEN": "<the first line of the key file install.sh --api-key-file reads>",
-    "ANTHROPIC_MODEL": "qwen4",
-    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "qwen4",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL": "qwen4",
-    "ANTHROPIC_DEFAULT_OPUS_MODEL": "qwen4",
-    "CLAUDE_CODE_SUBAGENT_MODEL": "qwen4",
-    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "524288",
-    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "480000",
-    "API_TIMEOUT_MS": "3600000",
-    "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
-    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
-  }
-}
-```
-
-- `ANTHROPIC_BASE_URL` is where `install.sh --publish` exposes the API — Basalt serves the Anthropic protocol under
-  `/v1`, so the base carries no `/v1` suffix. Use the server's LAN address where its host name does not resolve to it.
-- `ANTHROPIC_AUTH_TOKEN` goes out as `Authorization: Bearer` (Basalt also accepts `x-api-key`) and must equal the first
-  line of the key file. Without a key on the server keep the line with any placeholder value: Claude Code treats a base
-  URL alone as no credential and asks you to log in. Basalt then checks the `Host` header instead (with a key that
-  check is off), so reach it by IP address or list the names clients use with `--allowed-host`. Make the file private
-  (`chmod 600`): it holds the key, and both cross the network in plain HTTP.
-- The model names: with one model loaded, Basalt serves any model name with it, so no call fails over a name. Remap
-  every tier (main, haiku for Claude Code's background calls, sonnet, opus, subagents) to the served alias anyway:
-  Claude Code applies its Claude-specific behaviour to `claude-*` names, and `CLAUDE_CODE_MAX_CONTEXT_TOKENS` applies to
-  names it does not recognise.
-- Context: `CLAUDE_CODE_MAX_CONTEXT_TOKENS` and `CLAUDE_CODE_AUTO_COMPACT_WINDOW` sized to the served model (512K
-  context → `524288` / `480000`); `API_TIMEOUT_MS` for long prompt reads.
-- `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` keeps Claude Code's pre-release request fields away from Basalt (it
-  ignores or drops them silently); `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` keeps Claude Code off Anthropic's own
-  endpoints.
 
 ## Notes
 

@@ -114,12 +114,17 @@ curl -sS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application
 The API is plain HTTP: the key and every prompt cross the network unencrypted. On a network you do not trust, publish
 it for this machine only (`--publish 127.0.0.1:8080`) and put what you trust in front of it.
 
+To work with it from a coding agent, [CLIENTS.md](CLIENTS.md) has the configuration for Claude Code, Codex, Gemini CLI,
+the DeepSeek Harness, OpenCode and pi.
+
 Basalt's settings are in `basalt_config.json` in the model folder; restart the service after an edit. The installer
-sets a context of 65,536 tokens and the `nvfp4` KV cache, which fit the smallest supported card: a card with more
+sets a context of 65,536 tokens and the `nvfp4` KV cache, which fit the smallest supported card, and lets Basalt
+shorten an answer to the room left in the context (`fit-max-tokens`, which coding agents need): a card with more
 memory takes a larger context ([Basalt's configuration reference](https://github.com/jesdga95/basalt/blob/main/docs/configuration/index.md)).
 
 ## Everything else
 
-[BUILD.md](BUILD.md) is the developer documentation: what the installed service consists of (the network, the user,
-the health checks), `install.sh` and its options, building the image yourself, the two kinds of release and where
-their images, SBOMs and security status are, the CI, and how to point Claude Code at the server.
+- [CLIENTS.md](CLIENTS.md): how to point a coding agent at the service.
+- [BUILD.md](BUILD.md), the developer documentation: what the installed service consists of (the network, the user,
+  the health checks), `install.sh` and its options, building the image yourself, the two kinds of release and where
+  their images, SBOMs and security status are, and the CI.
