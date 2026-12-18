@@ -4,4 +4,6 @@
 ARG BASE
 FROM ${BASE}
 COPY standin.py /usr/local/bin/basalt-standin
+# The base image's own user, said again here: not root.
+USER 65534:65534
 ENTRYPOINT ["/opt/basalt/.venv/bin/python", "-I", "/usr/local/bin/basalt-standin"]

@@ -125,7 +125,7 @@ up() {
     field "$release" 1 > /dev/null
     ! guest_exists "$name" || die "bp-$name exists already: test/vm.sh down $name"
     volume_exists "bp-base-$release.qcow2" || die "no cloud image for $release in the pool: test/vm.sh fetch $release"
-    [ -f "$firmware" ] && [ -f "$firmware_vars" ] || die "needs OVMF's firmware ($firmware)"
+    { [ -f "$firmware" ] && [ -f "$firmware_vars" ]; } || die "needs OVMF's firmware ($firmware)"
     if [ ! -f "$key" ]; then
         mkdir -p "$cache"
         ssh-keygen -q -t ed25519 -N '' -C basalt-podman-test -f "$key"
