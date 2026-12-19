@@ -236,32 +236,29 @@ package in `pyproject.toml` at the version it got, as Basalt keeps that file, an
 Basalt's: the lock in the image is the one its venv was made from.
 
 After a Basalt update, run its server tests in the image, as Basalt's CI runs them (`pytest serve/tests -n auto
---dist worksteal`, with Basalt's `conftest.py`), against a checkout of the same commit and without network; about half
-a minute for its roughly 2,100 tests. The test stage is the image plus pytest, pytest-xdist, Node.js (`NODE_VERSION`,
-default 26.15.0, the official build, verified against the checksums published with it) and `openssl`, so the tests
-that start those two run in it too; the tests that still skip there need a LAN address or IPv6 (the run has no
-network), a model pack, the `openai` package or Windows. Its default command is
-that one (`release.sh local` does the same before every rel- release):
+--dist worksteal`, with Basalt's `conftest.py`), without network; about half a minute for its roughly 2,500 tests.
+The test stage is the image plus pytest, pytest-xdist, Node.js (`NODE_VERSION`, default 26.15.0, the official build,
+verified against the checksums published with it) and `openssl`, so the tests that start those two run in it too;
+the tests that still skip there need a LAN address or IPv6 (the run has no network), a model pack, the `openai`
+package or Windows. `release.sh local` does the same before every rel- release:
 
 ```sh
-TARGET=test ./build.sh                  # builds localhost/basalt-test:<tag>, on top of the image ./build.sh made
-podman run --rm --network none --userns=keep-id -v ~/git/basalt:/src:ro -w /src -e PYTHONDONTWRITEBYTECODE=1 \
-    localhost/basalt-test:<tag>
+./build.sh                    # localhost/basalt:<tag>, from the Basalt checkout's HEAD
+TARGET=test ./build.sh        # localhost/basalt-test:<tag>, on top of that image
+./test-image.sh <tag>         # the tests; arguments after the tag go to pytest in place of its default ones
 ```
 
-From Basalt 0.8.0 on its tests check the venv against the checkout's `uv.lock`, and that lock against its
-`pyproject.toml`: the image's two files have to stand in for the checkout's, mounted over them (`release.sh local`
-does that too):
+`test-image.sh` is where the tests get their Basalt from, and it keeps to one rule: a test uses no program of Basalt
+but the ones that have just been built to be tested. The tests are the checkout's, and a checkout can hold the
+programs of an earlier build (`bin/`, `build/`), which two of the tests take for the built engine and would judge
+in place of the image's. So the script refuses an image that holds another commit than the checkout is at; it gives
+the tests an export of that commit (`git archive HEAD`: the commit's files and nothing else), not the checkout; and
+it puts the image's own programs, copied out of it, into that tree as its `bin/`. The two tests then run, on the
+engine the image holds, where without a `bin/` they would skip.
 
-```sh
-ctr=$(podman create localhost/basalt:<tag>)
-for f in pyproject.toml uv.lock; do podman cp "$ctr:/opt/basalt/$f" - | tar -xO > "/tmp/$f"; done; podman rm "$ctr"
-podman run --rm --network none --userns=keep-id -v ~/git/basalt:/src:ro \
-    -v /tmp/pyproject.toml:/src/pyproject.toml:ro -v /tmp/uv.lock:/src/uv.lock:ro \
-    -w /src -e PYTHONDONTWRITEBYTECODE=1 localhost/basalt-test:<tag>
-```
-
-A failure that 3.12 does not show is a 3.14 difference to investigate before deploying the image.
+From Basalt 0.8.0 on its tests check the venv against the tree's `uv.lock`, and that lock against its
+`pyproject.toml`: the image's two files stand in for the commit's (a source build resolves the lock again, for the
+newest packages), which `test-image.sh` sees to as well.
 
 ## CI and releases
 
@@ -269,7 +266,7 @@ Two GitHub Actions workflows run on GitHub's own runners:
 
 - **Code scanning** (`.github/workflows/code-scan.yml`): daily (03:17 UTC), on every push to `main` and on pull
   requests. CodeQL (the workflows and the Python scripts), zizmor (workflow security), Hadolint (the Containerfile;
-  `.hadolint.yaml`), ShellCheck (`build.sh`, `get.sh`, `install.sh`, `release.sh` and the scripts in `test/`) and Trivy (misconfigurations and secrets in
+  `.hadolint.yaml`), ShellCheck (`build.sh`, `get.sh`, `install.sh`, `release.sh`, `test-image.sh` and the scripts in `test/`) and Trivy (misconfigurations and secrets in
   the repository, `.trivyignore`; on the daily run also the packages of the newest published image, against that day's
   vulnerability data). Results go to the repository's Security tab as code scanning alerts; the jobs fail only when a
   scanner cannot run.

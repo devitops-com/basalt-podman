@@ -87,8 +87,8 @@ jobs:
         run: |
           podman run --rm -v "$PWD:/repo:ro" -w /repo "$HADOLINT_IMAGE" hadolint --no-fail --format sarif Containerfile > hadolint.sarif
           python3 -c 'import json; r = json.load(open("hadolint.sarif"))["runs"][0]["results"]; print(f"hadolint: {len(r)} finding(s)")'
-      - name: ShellCheck (build.sh, get.sh, install.sh, release.sh, the tests' scripts)
-        run: python3 .github/scripts/shellcheck_sarif.py shellcheck.sarif build.sh get.sh install.sh release.sh test/*.sh test/recipes/*.sh
+      - name: ShellCheck (build.sh, get.sh, install.sh, release.sh, test-image.sh, the tests' scripts)
+        run: python3 .github/scripts/shellcheck_sarif.py shellcheck.sarif build.sh get.sh install.sh release.sh test-image.sh test/*.sh test/recipes/*.sh
       - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           sarif_file: hadolint.sarif
