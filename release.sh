@@ -144,6 +144,9 @@ packaging_version() {
     [ "$(git symbolic-ref --short HEAD 2>/dev/null)" = main ] || die "a new version is tagged on main: check it out first"
     [ -z "$(git status --porcelain --untracked-files=no)" ] || die "uncommitted changes: commit or stash them first"
     [ "$(git rev-list --count HEAD..origin/main)" -eq 0 ] || die "main is behind origin/main: pull first"
+    # A version says what it changed: its entry is in the commit it is tagged on.
+    grep -qE "^## ${version//./\\.}( |\$)" CHANGELOG.md 2> /dev/null \
+        || die "CHANGELOG.md has no entry for $version (a line \"## $version (date)\"): write it and commit it first"
     version_commit=$(git rev-parse HEAD)
 }
 

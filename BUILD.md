@@ -10,6 +10,7 @@ distribution, `make`, and the releases with their CI. The other documents:
   firewall), per distribution.
 - [CLIENTS.md](CLIENTS.md): how to point a coding agent at the service.
 - [SECURITY.md](SECURITY.md): the security side of all of it.
+- [CHANGELOG.md](CHANGELOG.md): what changed in each version of this packaging.
 
 ## What is where
 
@@ -668,8 +669,10 @@ Their findings at release time and today, and their SBOMs:
 usage.
 
 **The packaging version.** `publish` and `local` tag a new vX.Y.Z on main's HEAD (main clean, not behind
-`origin/main`, the version newer than every one so far) and push main with the tags. An existing vX.Y.Z is
-released as tagged; `local` then needs HEAD to be that commit, since it builds this checkout.
+`origin/main`, the version newer than every one so far) and push main with the tags. The commit has to carry the
+version's entry in [CHANGELOG.md](CHANGELOG.md), a line `## vX.Y.Z (date)` and what changed under it: neither
+command tags a new version without one. An existing vX.Y.Z is released as tagged; `local` then needs HEAD to be
+that commit, since it builds this checkout.
 
 **The daily run** takes the newest vX.Y.Z and Basalt's newest release, and makes their gh- release if it does not
 exist yet (a Basalt release whose archive is not attached yet is tried again the next day). A gh- release builds

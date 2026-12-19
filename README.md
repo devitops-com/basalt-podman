@@ -162,4 +162,5 @@ the user; `loginctl disable-linger` turns it off, where no other service of the 
 - [BUILD.md](BUILD.md), the developer documentation: what the installed service consists of, what each workflow
   needs on the machine, `install.sh`, building the image yourself, Basalt's own tests in the image, the tests of
   the installers on each distribution, `make`, and the two kinds of release with their CI.
+- [CHANGELOG.md](CHANGELOG.md): what changed in each version of this packaging.
 - [LICENSE](LICENSE): the MIT licence, for this packaging. Basalt has its own.
