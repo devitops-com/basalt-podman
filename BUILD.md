@@ -390,10 +390,12 @@ workflow, as they use its CUDA, and Basalt's exact package pins.
 Images built here take each package Basalt lists at its newest release instead: Basalt's pins can lag behind
 security fixes ([SECURITY.md](SECURITY.md#python-packages)). Basalt pins its packages in `uv.lock`, and
 `basalt serve` starts only with exactly the versions `/opt/basalt/uv.lock` pins. So an image built here resolves
-that lock again, for the newest releases and for its own Python alone (`requires-python` becomes `==3.14.*`, which
-gives one version of each package), pins each package in `pyproject.toml` at the version it got, as Basalt keeps
-that file, and carries those two files in place of Basalt's: the lock in the image is the one its venv was made
-from. Basalt's tests, below, are the check that the newer packages still suit Basalt.
+that lock again for the newest releases, as Basalt resolves its own: for every Python that Basalt's
+`requires-python` names (Basalt's tests ask that of the file). It then pins each package in `pyproject.toml` at
+the version it got, as Basalt keeps that file, and carries those two files in place of Basalt's: the lock in the
+image is the one its venv was made from. Where the newest release of a package no longer suits the oldest of
+those Pythons, uv would lock two versions of it, which `pyproject.toml` cannot pin: the build stops there and
+names the package. Basalt's tests, below, are the check that the newer packages still suit Basalt.
 
 ## Basalt's tests, in the image
 

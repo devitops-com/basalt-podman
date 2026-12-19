@@ -76,11 +76,13 @@ RUN uv python install "${PYTHON_VERSION}"
 #   pyproject.toml and uv.lock (Basalt 0.8.0 and later): `basalt serve` first checks that the venv holds exactly what
 #     /opt/basalt/uv.lock pins and does not start otherwise, so the venv is the one `uv sync --locked` makes, as
 #     Basalt's own build makes it (the project's packages, no dependency group; --locked also fails on a uv.lock that
-#     does not match its pyproject.toml). newest resolves the lock again first, for this image's Python alone (one
-#     version of each package; a range of Pythons can give two): the pins go, `uv lock --upgrade` takes the newest
-#     releases, and each package is pinned again in pyproject.toml at the version it got, as Basalt keeps the file
-#     (its tests compare the two). That pyproject.toml and uv.lock go to /opt/basalt-lock, for the runtime stage to
-#     put over the tree's; the directory stays empty otherwise.
+#     does not match its pyproject.toml). newest resolves the lock again first, as Basalt resolves its own: for
+#     every Python that Basalt's requires-python names (its tests ask that of the file). The pins go,
+#     `uv lock --upgrade` takes the newest releases, and each package is pinned again in pyproject.toml at the
+#     version it got, as Basalt keeps the file (its tests compare the two). Where the newest release of a package
+#     no longer suits the oldest of those Pythons, uv locks two versions of it, which pyproject.toml cannot pin:
+#     the build stops there and names the package. That pyproject.toml and uv.lock go to /opt/basalt-lock, for
+#     the runtime stage to put over the tree's; the directory stays empty otherwise.
 #   requirements.txt (before 0.8.0): newest installs the list without its pins.
 #
 # Either way the installed versions are recorded in the venv, as requirements.installed.txt.
@@ -93,12 +95,14 @@ RUN set -eu; \
     mkdir /opt/basalt-lock; \
     if [ -f /opt/basalt/uv.lock ]; then \
         if [ "${PYTHON_PINS}" = newest ]; then \
-            python_minor=$(echo "${PYTHON_VERSION}" | cut -d. -f1,2); \
-            sed -E -i -e 's/^([[:space:]]*"[A-Za-z0-9._-]+(\[[^]]*\])?)[[:space:]]*==[^";[:space:]]*/\1/' \
-                      -e "s/^requires-python[[:space:]]*=.*/requires-python = \"==${python_minor}.*\"/" /opt/basalt/pyproject.toml; \
+            sed -E -i 's/^([[:space:]]*"[A-Za-z0-9._-]+(\[[^]]*\])?)[[:space:]]*==[^";[:space:]]*/\1/' /opt/basalt/pyproject.toml; \
             uv lock --project /opt/basalt --upgrade --python "${PYTHON_VERSION}"; \
             uv export --project /opt/basalt --frozen --all-groups --no-emit-project --no-hashes --no-header --no-annotate \
-                | sed -n -E 's/^([A-Za-z0-9._-]+)==([^ ;]+).*/\1 \2/p' > /tmp/locked.txt; \
+                | sed -n -E 's/^([A-Za-z0-9._-]+)==([^ ;]+).*/\1 \2/p' | sort -u > /tmp/locked.txt; \
+            twice=$(cut -d' ' -f1 /tmp/locked.txt | uniq -d | tr '\n' ' '); \
+            if [ -n "$twice" ]; then \
+                echo "the lock has two versions of: ${twice}(no single release suits every Python of Basalt's requires-python)" >&2; exit 1; \
+            fi; \
             while read -r name version; do \
                 sed -E -i "s/^([[:space:]]*\"${name//-/[-_.]}(\[[^]]*\])?)([[:space:]]*;[^\"]*)?\"/\1==${version}\3\"/I" /opt/basalt/pyproject.toml; \
             done < /tmp/locked.txt; \
