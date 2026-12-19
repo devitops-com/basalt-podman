@@ -13,8 +13,8 @@ one.
 Added
 
 - Basalt's engine tests (ctest), the CPU-labelled and the GPU-labelled half, run in an image: `test/engine.sh`.
-  `release.sh local` runs them before it publishes, and judges a failure against the newest gh- release: a test
-  that fails there as well is Basalt's and does not stop the release.
+  `release.sh local` runs them before it publishes, and the release notes carry the result with the names of
+  the tests that failed.
 - `Makefile`: every workflow as a target; `make` alone lists them with their arguments.
 - `SECURITY.md`: the security of the container, the image and the releases in one document, and how to report a
   vulnerability.

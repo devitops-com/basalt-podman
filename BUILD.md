@@ -176,8 +176,6 @@ usual text tools (`sed`, `grep`, `awk`, `find`), which every distribution here i
 - **`local`** builds, tests and publishes from this machine, so it needs everything of
   [the build](#to-build-the-image) and of [both test suites](#to-run-basalts-tests), the card included, and:
   - `jq`;
-  - the CUDA devel image of the newest gh- release (13.0.2 at Basalt 0.10.0) as well as the build's own: the
-    engine tests run on that release's image first, as the baseline;
   - gh's `write:packages` scope, to push the image: `gh auth refresh -s write:packages`;
   - the Basalt checkout clean, with its HEAD pushed to the main of its origin on GitHub.
 
@@ -477,11 +475,10 @@ only on a CPU that has it. Skipped tests are listed and do not fail the run.
 The results are kept in that folder as `results-cpu.tsv` and `results-gpu.tsv`, a line for each test with its name
 and what became of it; a run with ctest arguments of its own writes `results-<half>.partial.tsv` instead.
 
-**The baseline.** A gh- image is Basalt's release as Basalt built it, so it tells Basalt's faults from this
-packaging's: with `BASELINE`, a test that fails in both images does not fail the run, and one that fails in the
-other image alone does (the newer CUDA, the newer Python packages, the build here). `release.sh local` runs the
-suite on the newest gh- release once, keeps its results, and publishes a rel- release only if no engine test fails
-that passes there.
+**Comparing two images.** With `BASELINE`, a test that fails in both images does not fail the run, and one that
+fails in the image under test alone does. That helps to tell a fault of Basalt from one of the build, as long as
+both images hold the same test: a check that Basalt added since the baseline's commit fails in the newer image
+alone, whoever is at fault. So it is an aid for reading the results, and no release depends on it.
 
 ### Results
 
@@ -688,9 +685,11 @@ rules those out). Pull the fork's main from Basalt's first to release Basalt's n
 Debian's fixes and the newest Python packages as of that moment, whatever the day's cache holds; the compile stays
 cached. Then, in the built image, it runs [Basalt's server tests](#the-servers-tests) and
 [its engine tests](#the-engines-tests), both halves, on this machine's card: the `basalt` service stops for the
-GPU-labelled half, about a quarter of an hour. Nothing is published unless the server's tests pass and no engine
-test fails that passes in the newest gh- release's image. Released again with the same two commits, to take fixes
-that came out since, it gets the next rebuild number: `rel-vX.Y.Z_basalt-<commit>-2`, `-3`, and so on.
+GPU-labelled half, about a quarter of an hour. Nothing is published unless the server's tests pass. The engine
+tests have to run to the end, and their result goes into the release notes with the names of the tests that
+failed: what a failed engine test means is judged test by test, and it does not stop the release. Released
+again with the same two commits, to take fixes that came out since, it gets the next rebuild number:
+`rel-vX.Y.Z_basalt-<commit>-2`, `-3`, and so on.
 
 **`install`** verifies both attestations of the release's digest with `gh attestation verify`, pulls that digest
 and runs the release's own `install.sh --image ghcr.io/<owner>/basalt@<digest> --now` with that release's unit
