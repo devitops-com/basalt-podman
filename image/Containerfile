@@ -1,14 +1,15 @@
-# Basalt runtime image, built in three stages from one of two Basalt sources that build.sh stages as basalt.tar.gz:
+# Basalt runtime image, built in four stages from one of two Basalt sources that build.sh stages as basalt.tar.gz:
 #
 #   source    a git archive of the Basalt checkout's HEAD, compiled here (local builds and rel- releases: the CUDA
-#             devel image below, CPython 3.14.10)
+#             devel image below, CPython 3.14.11)
 #   release   Basalt's official release archive, basalt-vX.Y.Z-linux-x64.tar.gz (gh- releases on GitHub: the CUDA
 #             runtime image and the Python that Basalt's own release build uses, passed by the release workflow)
 #
 # Either way the Basalt tree is what Basalt's release archive holds: the source build runs Basalt's own
 # tools/package_release.py. Nothing from the build host goes in: no host binaries, no host CUDA libraries, no host uv.
-# It is pinned, not bit-for-bit reproducible: the bases are tags (the release workflow records their digests), the
-# apt packages are whatever the distributions serve at build time, and nvcc output differs between builds.
+# The build names the version of every tool it uses, but two builds of one commit do not give the same image byte
+# for byte: the bases are tags, which move (the release workflow records their digests), the apt packages are
+# whatever the distributions serve at build time, and nvcc's output differs between builds (SECURITY.md).
 #
 #   pyvenv    installs the pinned uv release (checksum-verified against the release's .sha256 asset), the CPython
 #             it manages, and the server's venv from Basalt's own list of its packages: what uv.lock pins (Basalt
@@ -46,7 +47,7 @@ RUN apt-get update \
 
 # uv from its GitHub release, verified against the checksum asset published beside the tarball (the release is
 # immutable on GitHub, so neither can be replaced).
-ARG UV_VERSION=0.13.13
+ARG UV_VERSION=0.14.0
 ARG UV_TARGET=x86_64-unknown-linux-gnu
 RUN set -eux; \
     base="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}"; \
@@ -62,9 +63,9 @@ ENV UV_PYTHON_INSTALL_DIR=/usr/local/python \
     UV_COMPILE_BYTECODE=1 \
     UV_NO_CACHE=1
 
-# CPython 3.14.10 is this project's choice for local builds (Basalt itself supports 3.12+ and tests 3.12); a gh-
+# CPython 3.14.11 is this project's choice for local builds (Basalt itself supports 3.12+ and tests 3.12); a gh-
 # release passes the version Basalt's own release build uses.
-ARG PYTHON_VERSION=3.14.10
+ARG PYTHON_VERSION=3.14.11
 RUN uv python install "${PYTHON_VERSION}"
 
 # Basalt's list of the server's packages, staged by build.sh as python/, pins every package exactly. basalt installs

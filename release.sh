@@ -12,7 +12,9 @@
 #   ./release.sh local vX.Y.Z [--yes]
 #       rel-vX.Y.Z_basalt-<commit>, compiled here by build.sh from the Basalt checkout's HEAD ($BASALT_SRC, default
 #       ~/git/basalt: a clone of a Basalt fork; clean, and pushed to the main of its origin on GitHub), tested (Basalt's
-#       server tests in the image: a failure stops the release), with Debian's newest fixes and each Python package Basalt
+#       server tests and its engine tests, both halves, in the image and on this machine's card: a failure stops the
+#       release, but for an engine test that fails in the newest gh- release's image as well, which is Basalt's own;
+#       the basalt service here stops for the GPU half), with Debian's newest fixes and each Python package Basalt
 #       lists at its newest release as of now (a fresh refresh, whatever the day's cache holds; from Basalt 0.8.0 on
 #       with its uv.lock resolved again for them, which the image carries in place of Basalt's); pushed to
 #       ghcr.io/<owner>/basalt (not attested, :latest untouched), tagged in git (vX.Y.Z too when
@@ -245,6 +247,7 @@ fi
 
 # ---- local: rel- built here --------------------------------------------------------------------------------------------
 command -v podman > /dev/null || die "local needs podman"
+command -v jq > /dev/null || die "local needs jq"
 src=${BASALT_SRC:-$HOME/git/basalt}
 basalt_commit=$(git -C "$src" rev-parse HEAD) || die "$src is not a git checkout (BASALT_SRC)"
 [ -z "$(git -C "$src" status --porcelain --untracked-files=no)" ] || die "$src has uncommitted changes: a release builds a clean commit"
@@ -276,17 +279,26 @@ scopes=$(gh api -i user 2>/dev/null | tr -d '\r' | sed -n 's/^[Xx]-[Oo][Aa]uth-[
 [[ ", $scopes," == *", write:packages,"* ]] \
     || die "pushing to ghcr.io needs gh's write:packages scope (the active token has: ${scopes:-none}): gh auth refresh -s write:packages"
 
+# The baseline of the engine tests: the image of Basalt's newest release, which is the newest gh- release ("Latest").
+baseline_tag=$(gh release view -R "$gh_repo" --json tagName --jq .tagName) || die "no gh- release yet to judge the engine tests against"
+[[ $baseline_tag == gh-* ]] || die "the latest release, $baseline_tag, is not a gh- release: nothing to judge the engine tests against"
+baseline_ref=$(gh release download "$baseline_tag" -R "$gh_repo" --pattern image.txt --output -) \
+    || die "release $baseline_tag has no image.txt"
+[[ $baseline_ref =~ ^ghcr\.io/[a-z0-9._-]+/basalt@sha256:[0-9a-f]{64}$ ]] || die "release $baseline_tag names an unexpected image: $baseline_ref"
+
 echo "release $tag of $gh_repo, built here"
 echo "  version  $version$([ -n "$version_new" ] && echo ", new: tagged on main's HEAD") ($(git rev-parse --short "$version_commit"))"
 if [ -n "$version_new" ] && [ "$(git rev-list --count origin/main..main)" -gt 0 ]; then
     echo "           main is pushed with the tags ($(git rev-list --count origin/main..main) commit(s))"
 fi
 echo "  Basalt   ${basalt_commit:0:10} \"$basalt_subject\" ($src_repo's main, checked out in $src),"
-echo "           compiled here (CUDA 13.1.2, Python 3.14.10)"
+echo "           compiled here (CUDA 13.1.2, Python 3.14.11)"
 [[ $tag =~ -[0-9]+$ ]] && echo "  rebuild  ${tag##*-} of these two commits: Debian's and the Python packages' newest releases as of now"
-echo "  then     run Basalt's server tests in the image (as Basalt's CI: pytest -n auto; a failure stops the release), scan it and"
-echo "           write its SBOM, push $image_remote:$tag (not attested, :latest untouched), push the git tag(s),"
-echo "           create the GitHub pre-release $tag, switch the units here"
+echo "  then     run Basalt's tests in the image: its server tests (as Basalt's CI: pytest -n auto) and its engine tests"
+echo "           (ctest, the CPU- and the GPU-labelled half, on this machine's card: the basalt service stops for the"
+echo "           second). A failure stops the release, but for an engine test that fails in $baseline_tag too."
+echo "           Then scan it and write its SBOM, push $image_remote:$tag (not attested, :latest untouched), push the"
+echo "           git tag(s), create the GitHub pre-release $tag, switch the units here"
 confirm "go ahead?"
 
 # A release takes the newest bases (the distroless runtime's fixes come only with a newer base: it cannot be upgraded in
@@ -296,8 +308,8 @@ VERSION=$tag IMAGE_SOURCE="https://github.com/$gh_repo" REFRESH="$refresh" PULL=
 
 # Basalt's server tests as Basalt's CI runs them (pytest with its conftest, -n auto --dist worksteal), in this image:
 # the test stage is the image just built plus pytest, pytest-xdist and the two programs some tests start, Node.js and
-# openssl (the same inputs, so every layer is the image's, which test-image.sh checks), without network. The tests
-# are the commit's, and the only programs of Basalt they get are this image's, built a moment ago: test-image.sh
+# openssl (the same inputs, so every layer is the image's, which test/image.sh checks), without network. The tests
+# are the commit's, and the only programs of Basalt they get are this image's, built a moment ago: test/image.sh
 # hands them an export of the commit, not the checkout, where an earlier build may have left an engine. Nothing is
 # published unless they pass; the test image is removed afterwards.
 scan_dir=$(mktemp -d)
@@ -305,13 +317,32 @@ VERSION=$tag IMAGE_SOURCE="https://github.com/$gh_repo" REFRESH="$refresh" PULL=
     > "$scan_dir/test-build.txt" 2>&1 \
     || { tail -20 "$scan_dir/test-build.txt" >&2; die "cannot build the test image: nothing published"; }
 echo "testing: Basalt's server tests in the image (pytest -n auto, as Basalt's CI)"
-IMAGE=localhost/basalt BASALT_SRC="$src" ./test-image.sh "$tag" > "$scan_dir/tests.txt" 2>&1 \
+IMAGE=localhost/basalt BASALT_SRC="$src" test/image.sh "$tag" > "$scan_dir/tests.txt" 2>&1 \
     || { tail -30 "$scan_dir/tests.txt" >&2; podman rmi "localhost/basalt-test:$tag" > /dev/null 2>&1 || true
          die "Basalt's server tests fail in the image: nothing published"; }
 podman rmi "localhost/basalt-test:$tag" > /dev/null 2>&1 || true
 tests=$(grep -E '^[0-9]+ passed' "$scan_dir/tests.txt" | tail -1)
 [ -n "$tests" ] || { tail -10 "$scan_dir/tests.txt" >&2; die "cannot read the test result: nothing published"; }
 echo "tested: $tests"
+
+# Basalt's engine tests (ctest), the CPU- and the GPU-labelled half, in this image and on this machine's card
+# (test/engine.sh; Basalt's own CI has no card and never runs the second half). A test that fails in the image of
+# Basalt's newest release as well is Basalt's, and does not stop this release: that image, the newest gh- release,
+# is tested first (once: its results are kept) and is the baseline. Nothing is published if a test fails here that
+# passes there.
+echo "testing: Basalt's engine tests in the image (ctest, both halves; the baseline is $baseline_tag)"
+podman image exists "$baseline_ref" || podman pull -q "$baseline_ref" > /dev/null \
+    || die "cannot pull $baseline_ref, the baseline of the engine tests: nothing published"
+BASALT_SRC="$src" REUSE=yes STOP_SERVICE=yes test/engine.sh "$baseline_ref" all > "$scan_dir/engine-baseline.txt" 2>&1 || true
+[ "$(grep -c -E '^test/engine.sh: (CPU|GPU)-labelled tests: [0-9]+ finished' "$scan_dir/engine-baseline.txt")" -eq 2 ] \
+    || { tail -20 "$scan_dir/engine-baseline.txt" >&2; die "the engine tests did not run in $baseline_tag: nothing published"; }
+BASALT_SRC="$src" STOP_SERVICE=yes BASELINE="$baseline_ref" test/engine.sh "$tag" all > "$scan_dir/engine-tests.txt" 2>&1 \
+    || { grep '^test/engine.sh: ' "$scan_dir/engine-tests.txt" | tail -20 >&2
+         die "Basalt's engine tests fail in the image and not in $baseline_tag: nothing published"; }
+engine_tests=$(sed -n -E 's#^test/engine.sh: ((CPU|GPU)-labelled tests: [0-9]+ finished.*)$#\1#p' "$scan_dir/engine-tests.txt" | paste -sd ';' | sed 's/;/; /g')
+engine_known=$(sed -n -E 's#^test/engine.sh: not passed here and in .* alike \(Basalt.s\): (.*)$#\1#p' "$scan_dir/engine-tests.txt")
+[ -n "$engine_tests" ] || die "cannot read the engine tests' result: nothing published"
+echo "tested: $engine_tests${engine_known:+ (failing as in $baseline_tag: $engine_known)}"
 
 # Scan it and write its SBOM before anything is published, with the release workflow's pinned tool images.
 tool_image() { sed -n "s/^  $1: //p" .github/workflows/release.yml; }
@@ -369,15 +400,15 @@ push_tags "${tags[@]}" || { git tag -d "${tags[@]}" > /dev/null; exit 1; }
     echo "| --- | --- |"
     echo "| Kind | rel-: Basalt compiled from source on a local host |"
     echo "| Basalt | $basalt_version plus the commits up to [${basalt_commit:0:8}](https://github.com/$src_repo/commit/$basalt_commit), the main of $src_repo |"
-    echo "| Built | locally, by \`./release.sh local\`; Basalt's server tests run in the image first; not attested |"
-    echo "| Python | 3.14.10, with each package Basalt lists at its newest release |"
+    echo "| Built | locally, by \`./release.sh local\`; Basalt's server and engine tests run in the image first; not attested |"
+    echo "| Python | 3.14.11, with each package Basalt lists at its newest release |"
     echo "| The other kind | gh- releases: Basalt's official release archive, built and attested on GitHub |"
     echo
     echo "The gh- and rel- releases of one packaging version (here $version) are tags on the same commit of this repository, so GitHub's \"compare\" shows no difference between them: they differ in the image, not in this repository's files. [What the two kinds are](https://github.com/$gh_repo/blob/main/BUILD.md#releases)."
     echo
     echo "Basalt at [${basalt_commit:0:10}](https://github.com/$src_repo/commit/$basalt_commit) (\"$basalt_subject\"), the main of $src_repo,"
     echo "compiled on a local build host by \`./release.sh local\` — **not built on GitHub and not attested** — and packaged by"
-    echo "[$version](https://github.com/$gh_repo/tree/$version) with CUDA 13.1.2, Python 3.14.10 and, instead of Basalt's pins,"
+    echo "[$version](https://github.com/$gh_repo/tree/$version) with CUDA 13.1.2, Python 3.14.11 and, instead of Basalt's pins,"
     echo "the newest release of each Python package Basalt lists as of $(date -u +%F): $packages."
     echo
     echo "| | |"
@@ -385,6 +416,7 @@ push_tags "${tags[@]}" || { git tag -d "${tags[@]}" > /dev/null; exit 1; }
     echo "| Image | \`$image_remote:$tag\` = \`$image_remote@$digest\` (also in \`image.txt\`) |"
     echo "| SBOM | \`sbom.spdx.json\` (Syft, attached) |"
     echo "| Tests | Basalt's server tests in this image: $tests |"
+    echo "| Engine tests | in this image, on the build host's card: $engine_tests${engine_known:+. Failing here and in $baseline_tag alike: $engine_known} |"
     echo
     echo "### Security at release time"
     echo

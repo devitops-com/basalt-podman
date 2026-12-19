@@ -2,7 +2,7 @@
 # build.sh: build the Basalt image localhost/basalt:<tag> (also tagged :latest), from one of two Basalt sources:
 #
 #   source (default)  the Basalt checkout's HEAD, compiled inside the image with pinned builder and tool versions
-#                     (CUDA 13.1.2, CPython 3.14.10); nothing from the host goes in, so the checkout needs no build
+#                     (CUDA 13.1.2, CPython 3.14.11); nothing from the host goes in, so the checkout needs no build
 #                     tools, no bin/ and no prior rebuild — just the commit. Local builds and rel- releases.
 #   release           BASALT_TARBALL, Basalt's official release archive (basalt-vA.B.C-linux-x64.tar.gz), unpacked as
 #                     it is, with the CUDA runtime image and Python that Basalt's release build uses (CUDA_IMAGE and
@@ -25,8 +25,8 @@
 #                   a release build names Basalt's runtime image, e.g. docker.io/nvidia/cuda:13.0.2-runtime-ubuntu24.04)
 #   DEBIAN_IMAGE    the base of the build stages for Python and the runtime's files (default docker.io/library/debian:trixie-slim)
 #   DISTROLESS_IMAGE  the runtime base: no shell, no package manager (default gcr.io/distroless/cc-debian13:latest)
-#   UV_VERSION      the uv release that builds the server's venv (default 0.13.13)
-#   PYTHON          the CPython version uv installs for the venv (default 3.14.10: this project's choice for local
+#   UV_VERSION      the uv release that builds the server's venv (default 0.14.0)
+#   PYTHON          the CPython version uv installs for the venv (default 3.14.11: this project's choice for local
 #                   builds; a release build names Basalt's, e.g. 3.12)
 #   IMAGE           the image name (default localhost/basalt; install.sh --image then names a build of another name)
 #   VERSION         the image tag and version label (default: `git describe` of this repository, as above)
@@ -61,8 +61,9 @@ fi
 revision=$(git -C "$here" rev-parse HEAD 2>/dev/null || echo unknown)
 
 # The context holds only what the image needs: the Basalt source as basalt.tar.gz, Basalt's list of the server's Python
-# packages for the venv stage (python/: pyproject.toml and uv.lock from Basalt 0.8.0 on, requirements.txt before), the
-# health check and the Containerfile. A private directory per run, so two builds cannot delete each other's context.
+# packages for the venv stage (python/: pyproject.toml and uv.lock from Basalt 0.8.0 on, requirements.txt before), and
+# out of image/ the health check, the image's check and the Containerfile. A private directory per run, so two builds
+# cannot delete each other's context.
 ctx=$(mktemp -d "$here/.build-context.XXXXXX")
 trap 'rm -rf "$ctx"' EXIT
 mkdir "$ctx/python"
@@ -122,9 +123,9 @@ build.sh: none of them: commit or stash, or FORCE=1 to build from HEAD anyway"
     # again for them, and the image carries that lock: `basalt serve` starts only with the versions its uv.lock pins.
     pins=newest
 fi
-install -m 0755 "$here/basalt-health.py" "$ctx/basalt-health"
-cp "$here/image-check.py" "$ctx/image-check.py"
-cp "$here/Containerfile" "$ctx/Containerfile"
+install -m 0755 "$here/image/basalt-health.py" "$ctx/basalt-health"
+cp "$here/image/image-check.py" "$ctx/image-check.py"
+cp "$here/image/Containerfile" "$ctx/Containerfile"
 
 # With --pull=never both bases must already be local; say so clearly instead of letting the build fail obscurely.
 if [ "${PULL:-never}" = never ]; then
@@ -163,9 +164,9 @@ podman build \
     --build-arg "DISTROLESS_IMAGE=$distroless_image" \
     --build-arg "BASALT_MODELS=${BASALT_MODELS:-qwen4exp}" \
     --build-arg "BUILD_JOBS=${BUILD_JOBS:-}" \
-    --build-arg "UV_VERSION=${UV_VERSION:-0.13.13}" \
+    --build-arg "UV_VERSION=${UV_VERSION:-0.14.0}" \
     --build-arg "UV_TARGET=$uv_target" \
-    --build-arg "PYTHON_VERSION=${PYTHON:-3.14.10}" \
+    --build-arg "PYTHON_VERSION=${PYTHON:-3.14.11}" \
     --build-arg "BASALT_VERSION=v${version}" --build-arg "BASALT_COMMIT=$commit" \
     --build-arg "IMAGE_VERSION=$tag" --build-arg "IMAGE_REVISION=$revision" \
     --build-arg "REFRESH=${REFRESH:-$(date -u +%F)}" \

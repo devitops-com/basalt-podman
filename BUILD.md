@@ -1,415 +1,580 @@
-# basalt-podman: building, releasing and how it works
+# basalt-podman: building, testing and releasing
 
-The developer documentation. [README.md](README.md) is the user's side: what this is, what a machine needs to run it,
-and the one command that installs it. Here: what the installed service consists of, `install.sh` and its options,
-building the image, the two kinds of release and where their images and security status are, and the CI.
-[CLIENTS.md](CLIENTS.md) is for whoever uses the service: how to point a coding agent at it.
+The developer documentation: what the installed service consists of, what each workflow needs on the machine,
+`install.sh`, building the image, Basalt's own tests in the image, the tests of the installers on each
+distribution, `make`, and the releases with their CI. The other documents:
+
+- [README.md](README.md): the user's side. What this is, what a machine needs to run it, and the one command that
+  installs it, with its options.
+- [HOSTS.md](HOSTS.md): what root sets up on the machine first (podman, the GPU for containers, SELinux, the
+  firewall), per distribution.
+- [CLIENTS.md](CLIENTS.md): how to point a coding agent at the service.
+- [SECURITY.md](SECURITY.md): the security side of all of it.
+
+## What is where
+
+| Path | What it is |
+| --- | --- |
+| `get.sh` | the installer a user runs ([README.md](README.md#install)) |
+| `install.sh`, `quadlet/` | writes the systemd units from the two templates in `quadlet/` ([install.sh](#installsh)) |
+| `build.sh`, `image/` | builds the image ([Build](#build)): the `Containerfile`, the health check the image carries (`basalt-health.py`) and the check the build runs in it (`image-check.py`) |
+| `release.sh` | makes a release, or installs one ([release.sh](#releasesh)) |
+| `Makefile` | every workflow as a target ([make](#make)) |
+| `test/image.sh`, `test/engine.sh`, `test/engine/` | Basalt's own tests, run in an image ([Basalt's tests, in the image](#basalts-tests-in-the-image)) |
+| `test/run.sh`, `test/gpu.sh` and the rest of `test/` | the installers' tests in guests ([Tests on the supported distributions](#tests-on-the-supported-distributions)) |
+| `test/results/` | what the tests and benchmarks gave for the images of a packaging version |
+| `.github/`, `.hadolint.yaml`, `.trivyignore` | the two workflows, their helper scripts, Dependabot's configuration and the scanners' recorded exceptions ([CI and releases](#ci-and-releases)) |
+
+The four scripts stay at the top because their paths are fixed from outside: the install command names `get.sh` by
+its URL, `get.sh` and `release.sh install` take `install.sh` and `quadlet/` out of a release tag's archive, and the
+release workflow runs `./build.sh` in one. The guides stay there for the links that published releases hold to them.
 
 ## What is installed
 
-- **Image** `localhost/basalt:<tag>` (and `:latest`) built here, or `ghcr.io/devitops-com/basalt:<release tag>` (see
-  [where to find the images, and their security status](#where-to-find-the-images-and-their-security-status)): Basalt's release tree — the binaries, the server, the expert profiles, draft vocabularies and
-  docs, exactly as Basalt's own release archive lays them out — with the CUDA libraries the engine needs (cuBLAS;
-  before Basalt 0.8.0 also the CUDA runtime, which later versions carry inside the programs),
-  a CPython venv for the server (uv-managed), on a distroless Debian 13 runtime (no shell, no package manager). Built here, Basalt is compiled from the checkout's
-  HEAD (CUDA 13.1.2, Python 3.14.10); on GitHub, a gh- release is Basalt's official release archive, unchanged, with
-  the CUDA and Python of Basalt's own release build. No models, no config, nothing from the build host. Pinned, not
-  bit-for-bit reproducible: see [Build](#build).
-- **Models** mounted read-only at `/models` (default host folder `~/.local/share/basalt`): the `.basalt` pack and
-  `basalt_config.json`. Nothing in the container can download a model or change the config: [`get.sh`](README.md#install)
-  downloads the pack on the host and writes the config, where the folder has none. Basalt supports
-  Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.6-35B-A3B, Hy4-flash, Inkling 2 Mini,
-  ERNIE-5.5-Flash, Gemma 4 and GLM-5.3-Flash — with their packs (where published; GLM-5.3-Flash has none) and support
-  details in [Basalt's models docs](https://github.com/jesdga95/basalt/blob/main/docs/models/index.md). The image
-  compiles the engine for the architectures `BASALT_MODELS` names (default `qwen4exp`, shared by Qwen4-35B-A3B and
-  Qwen3.8-Flash-Next); serving a different one means building with its architecture id.
-- **Cache** `~/.cache/basalt` mounted read-write: the engine log (`<model id>/engine.log`), the conversation disk cache
-  (`<model id>/conversations`) and the token totals (`basalt_config.totals.json`).
-- **Network** the `basalt` container is on an internal network only (`basalt-internal`, 10.89.5.0/24): no gateway, so
-  no route out and no DNS beyond it. It publishes the API on `0.0.0.0:8080` itself: podman's rootless port forwarder
-  delivers each connection into the container, which cannot open one out. Basalt sees every request come from the
-  container's own address, never as a local one, so the API key and Basalt's remote-only rules always apply. The API
-  is plain HTTP: the API key and every prompt cross the network unencrypted.
-- **User** the image's default user is `nobody`; the unit runs the server as the host user's id (`UserNS=keep-id`,
-  `User=<uid>:<gid>`), so the cache mount's files stay the user's own.
-- **Health** at start `basalt` reports ready once its model has loaded (`basalt-health` on `/health`), so `systemctl
-  --user start` waits for the load (up to 10 minutes: 300 checks 2 s apart and `TimeoutStartSec=600`; raise both for a
-  slower load). Afterwards a liveness check every 30 s: a server that stops answering
-  for three checks is killed and systemd restarts it. Failed starts are retried every 10 s, backing off to 5 minutes
-  (on a systemd before 254, which has no back-off, every 10 s). On stop the engine gets 100 s to write its
-  conversations to the disk cache.
-- **Boot** the units are the user's own, so `install.sh` turns linger on for the user: systemd then starts the
+- **Image**: `ghcr.io/devitops-com/basalt:<release tag>` for a release
+  ([where to find the images](#where-to-find-the-images)), `localhost/basalt:<tag>` (and `:latest`) for one built
+  here. It holds Basalt's release tree as Basalt's own archive lays it out (the programs, the server, the expert
+  profiles, the draft vocabularies, the docs), the CUDA library the engine loads at run time (cuBLAS) and a CPython
+  venv for the server, on a distroless Debian 13 runtime. A gh- image is Basalt's official release archive,
+  unchanged, with the CUDA and the Python of Basalt's own release build (13.0.2 and 3.12 at Basalt 0.10.0). An image
+  built here is compiled from the Basalt checkout's HEAD, with CUDA 13.1.2 and Python 3.14.11. No models, no
+  configuration, nothing from the build host.
+- **Models**: mounted read-only at `/models` (default host folder `~/.local/share/basalt`): the `.basalt` pack and
+  `basalt_config.json`. [`get.sh`](README.md#install) downloads the pack on the host and writes the configuration,
+  where the folder has none. Which models Basalt serves, their packs and what each needs is in
+  [Basalt's models docs](https://github.com/jesdga95/basalt/blob/main/docs/models/index.md). A gh- image holds the
+  engine for every architecture of Basalt's release. An image built here holds it for the architectures
+  `BASALT_MODELS` names (default `qwen4exp`, which Qwen4-35B-A3B and Qwen3.8-Flash-Next share): serving another
+  model means building with its architecture id.
+- **Cache**: `~/.cache/basalt`, mounted read-write: the engine log (`<model id>/engine.log`), the conversation disk
+  cache (`<model id>/conversations`) and the token totals (`basalt_config.totals.json`).
+- **Network**: the `basalt` container is on an internal network only (`basalt-internal`, 10.89.5.0/24), with no
+  route out, and publishes the API on `0.0.0.0:8080` itself, through podman's rootless port forwarder
+  ([SECURITY.md](SECURITY.md#the-network)).
+- **User**: the unit runs the server as the host user's id, not as root
+  ([SECURITY.md](SECURITY.md#the-user-and-its-privileges)), so the files in the cache stay the user's own.
+- **Health**: at start, `basalt` reports ready once its model has loaded (`basalt-health --ready` asks `/health`),
+  so `systemctl --user start` waits for the load: up to 10 minutes (300 checks 2 s apart and
+  `TimeoutStartSec=600`; raise both for a slower load). Afterwards a liveness check runs every 30 s
+  (`basalt-health --live`): a server that stops answering for three checks is killed, and systemd restarts it.
+  Failed starts are retried every 10 s, backing off to 5 minutes (on a systemd before 254, which has no back-off,
+  every 10 s). On stop the engine gets 100 s to write its conversations to the disk cache.
+- **Boot**: the units are the user's own, so `install.sh` turns linger on for the user: systemd then starts the
   service at boot, without a login (`loginctl disable-linger` undoes it).
-- **SELinux** where it is on, the three mounts carry the `z` option, with which podman labels the model folder, the
-  cache and the API key file for containers; the container stays confined ([HOSTS.md](HOSTS.md#selinux)).
-- **GPU** through the NVIDIA CDI device `nvidia.com/gpu=all` (`nvidia-ctk cdi list`).
+- **SELinux**: where it is on, the three mounts carry the `z` option, with which podman labels the model folder,
+  the cache and the API key file for containers ([HOSTS.md](HOSTS.md#selinux)).
+- **GPU**: through the NVIDIA CDI device `nvidia.com/gpu=all` (`nvidia-ctk cdi list` shows it).
+- **Command line**: the unit starts `basalt serve` with `--config /models/basalt_config.json`,
+  `--host 0.0.0.0`, `--port 8080`, `--totals-file` (in the cache), `--allowed-host` for each name and, with a
+  key, `--api-key-file`. These win over the same settings in `basalt_config.json`.
+
+What this setup protects against, and what it leaves open: [SECURITY.md](SECURITY.md#the-container).
 
 ## Prerequisites
 
-The build host and the run host are usually the same machine.
+What a machine needs for each workflow. The build host, the test host and the run host are usually one machine;
+the development machine is Debian 13 with podman 5.4.2, systemd 257, git 2.47, GNU make 4.4 and an NVIDIA RTX PRO
+4000 Blackwell.
 
-**Build host** (runs `./build.sh`):
+The programs named are the ones a standard installation can lack. Every workflow also uses the coreutils and the
+usual text tools (`sed`, `grep`, `awk`, `find`), which every distribution here installs by default.
 
-- Software: `podman` (multi-stage builds; tested with 5.4.2 here, and the release workflow builds with Ubuntu 24.04's
-  4.9.3), `git`, and the coreutils. That is all: no cmake, no ninja, no CUDA toolkit, no Python and no uv on the
-  host. The engine compiles inside the builder image; the checkout only has to be a git repository with a committed
-  HEAD.
-- Network, first build: the bases (`docker.io/nvidia/cuda:13.1.2-devel-ubuntu24.04` — the largest single
-  download —, `docker.io/library/debian:trixie-slim` for the build stages and `gcr.io/distroless/cc-debian13` for the
-  runtime); the apt repositories (Ubuntu's and NVIDIA's CUDA repository
-  for the builder's cmake, ninja and Python; Debian's for curl); GitHub (the pinned
-  uv release, and CPython from python-build-standalone); PyPI (the venv's packages); for the test image
-  (`TARGET=test`) also nodejs.org (the pinned Node.js release) and PyPI again (pytest). With the default `PULL=never` the
-  bases must already be local — the script says so and exits; `PULL=newer` pulls as needed.
-- Network, later builds: none while the build stages' cached layers are kept (see [Build](#build)). `podman image
-  prune` or `podman system prune` removes them; the next build then downloads and compiles everything again.
-- GPU: the build itself needs none — the engine compiles for sm_120 (Blackwell) with no device present, and nothing
-  runs CUDA during it. But build and run host are usually one machine, which does need the GPU the **Run host**
-  requirements below describe.
-- RAM: the compile is the hungry part — Ninja runs CPU threads + 2 nvcc jobs by default. Where the builder gets
-  OOM-killed, lower the parallelism: `BUILD_JOBS=<n> ./build.sh`.
-- Disk: the CUDA builder base (about 7 GB unpacked), the stage caches (several GB: they are what makes a rebuild fast)
-  and each built image (about 1.3 GB). `podman rmi docker.io/nvidia/cuda:13.1.2-devel-ubuntu24.04` reclaims the CUDA
-  base when you do not rebuild often; the next build then asks for a pull.
-- CPU: build time scales with cores and memory; the engine compile is the dominant cost (about 4 minutes on 24 cores
-  here).
+| Workflow | Programs | Besides |
+| --- | --- | --- |
+| Run the service | [README.md](README.md#requirements) | the three things root sets up: [HOSTS.md](HOSTS.md) |
+| Build the image | `podman`, `git`, `tar` | network, disk and memory: [below](#to-build-the-image) |
+| Basalt's server tests | `podman`, `git`, `tar`; `curl` for an image that has no test image yet | the Basalt checkout: [below](#to-run-basalts-tests) |
+| Basalt's engine tests | `podman`, `git`; for the GPU-labelled half `nvidia-smi` and `systemctl` | the Basalt checkout, a CUDA devel image, 5 to 7 GB of disk for each image tested; for the GPU-labelled half the card, set up for podman's containers: [below](#to-run-basalts-tests) |
+| The installers' tests in guests | `virsh`, `virt-install`, `qemu-img`, `cloud-localds`, `jq`, `curl`, `ssh` with `scp` and `ssh-keygen`; against the stand-in `podman`, with the card `nvidia-smi` | libvirt with KVM, OVMF; an image to make the stand-in from, or with the card IOMMU: [below](#to-test-the-installers-in-guests) |
+| Lint | `podman` | network: [below](#to-lint-and-to-use-make) |
+| `release.sh publish`, `dry-run` | `git`, `gh` | a GitHub login that may push to `main` and start workflows |
+| `release.sh install` | `gh`, `podman`, `git`, `tar` | a GitHub login; what running the service needs |
+| `release.sh local` | `git`, `gh`, `podman`, `jq`, `tar` | everything the build and both of Basalt's test suites need: [below](#to-release) |
+| `make` | GNU make 4, `bash`; `gh` for `ci-scan` | the programs of the workflow behind the target |
 
-**Run host**: [README.md, Requirements](README.md#requirements) and [HOSTS.md](HOSTS.md) (the GPU, the driver, GPU
-access for podman's containers, podman, SELinux). `install.sh` checks what its units need of the host before it
-writes them (`install.sh --check` does only that, and `get.sh` asks it before it downloads anything), turns linger on
-for the user, and fits the units to the host: the `z` option on the mounts where SELinux is on, no restart back-off
-on a systemd before 254. `get.sh` asks Basalt's doctor about the GPU.
+### To build the image
 
-Tested on the releases [HOSTS.md](HOSTS.md#supported-distributions) lists, the way
-[Tests on the supported distributions](#tests-on-the-supported-distributions) describes; the development machine is
-Debian 13 with podman 5.4.2, systemd 257 and an NVIDIA RTX PRO 4000 Blackwell.
+- **Programs:** `podman` with multi-stage builds (tested with 5.4.2 here; the release workflow builds with Ubuntu
+  24.04's 4.9.3), `git` and `tar`. No cmake, no ninja, no CUDA toolkit, no Python and no uv on the
+  host: the engine compiles inside the builder image. The Basalt checkout only has to be a git repository with a
+  committed HEAD.
+- **Network, first build:** the three base images (`docker.io/nvidia/cuda:13.1.2-devel-ubuntu24.04`, the largest
+  single download; `docker.io/library/debian:trixie-slim` for the build stages; `gcr.io/distroless/cc-debian13`
+  for the runtime), Ubuntu's, NVIDIA's and Debian's package repositories (the builder's cmake, ninja and Python;
+  curl), GitHub (the pinned uv release, and CPython from python-build-standalone) and PyPI (the venv's packages).
+  The test image (`TARGET=test`) also takes Node.js from nodejs.org and pytest from PyPI. With the default
+  `PULL=never` the base images must be local already: the script says so and stops. `PULL=newer` pulls as needed.
+- **Network, later builds:** none while the build stages' cached layers are kept. `podman image prune` and
+  `podman system prune` remove them, and the next build then downloads and compiles everything again.
+- **GPU:** none. The engine compiles for sm_120 (Blackwell) with no device present, and nothing runs CUDA during
+  the build.
+- **Memory:** the compile is the hungry part: Ninja runs as many compiler jobs as the CPU has threads, plus 2.
+  Where the builder is killed for want of memory, lower that: `BUILD_JOBS=<n> ./build.sh`.
+- **Disk:** the CUDA base (about 7 GB unpacked), the stage caches (several GB: they are what makes a rebuild fast)
+  and each built image (about 1 GB). `podman rmi docker.io/nvidia/cuda:13.1.2-devel-ubuntu24.04` gives the base's
+  space back when you do not rebuild often; the next build then asks for a pull.
+- **Time:** the engine compile dominates: about 4 minutes on 24 cores here.
 
-## Use
+### To run Basalt's tests
 
-A machine that only runs Basalt needs none of this: [`get.sh`](README.md#install) installs a release with one
-command. It fetches the release's own `install.sh` and unit templates (kept in
-`~/.local/share/basalt-podman/<release>/`), pulls the image by digest, asks Basalt's `doctor` in the image about the
-machine, makes the model folder with a pack and a `basalt_config.json` where there is none, makes an API key on a
-first install, and then runs that `install.sh`: everything below about `install.sh` holds for an install made that
-way. `get.sh --help` has its options and what it takes on trust. From a checkout, with an image built here:
+- **The Basalt checkout** (`BASALT_SRC`, default `~/git/basalt`), holding the commit the image under test was
+  built from. The tests are read from it; it is never changed.
+- **The server's tests** (`test/image.sh`) need nothing more where the image has its test image
+  (`TARGET=test ./build.sh` makes it). For an image without one, a pulled release for example, the script builds
+  it, which takes `curl` and the network: Docker Hub (`debian:trixie-slim`), GitHub (uv), nodejs.org, Debian's
+  packages and PyPI.
+- **The engine's tests** (`test/engine.sh`) are compiled first, in the CUDA devel image of the CUDA the image was
+  built with, and that image has to be local: `podman pull docker.io/nvidia/cuda:13.0.2-devel-ubuntu24.04` for a
+  gh- image of Basalt 0.10.0, the `13.1.2` one for an image built here (about 7 GB each). The first run also takes
+  Docker Hub (`debian:trixie-slim`, and for a gh- image the yq image that the release workflow pins), Ubuntu's
+  and Debian's package repositories and GitHub (Kitware's cmake). Memory and time are the build's: the
+  compile takes 3 to 5 minutes on 24 cores. The compiled tree stays, 5 to 7 GB for each image tested, under
+  `~/.cache/basalt-podman/engine-test`.
+- **The GPU-labelled half** needs the card set up for podman's containers as the service needs it (the driver
+  with `nvidia-smi`, and the CDI device `nvidia.com/gpu=all`: [HOSTS.md](HOSTS.md#the-gpu-for-containers)), and
+  the card to itself: the `basalt` service must not run meanwhile (`STOP_SERVICE=yes` stops it and starts it
+  again). The CPU-labelled half needs no card.
+
+### To test the installers in guests
+
+- **Virtualisation:** a CPU with it switched on, KVM, and libvirt with its system connection open to the user
+  (membership of the `libvirt` group; no `sudo`), with its `default` storage pool and `default` network.
+- **Programs:** `virsh`, `virt-install`, `qemu-img`, `cloud-localds`, `jq`, `curl`, `ssh` with `scp` and
+  `ssh-keygen`, and OVMF's firmware in `/usr/share/OVMF`. On Debian 13 that is:
+
+  ```sh
+  sudo apt-get install -y libvirt-daemon-system qemu-system-x86 libvirt-clients virt-install qemu-utils \
+      cloud-image-utils ovmf jq openssh-client curl
+  sudo usermod -aG libvirt "$USER"        # and log in again
+  ```
+
+- **An image for the stand-in** (`test/run.sh`): `podman` and a local `localhost/basalt:latest` (`./build.sh`
+  makes it; `BASALT_TEST_BASE` names another).
+- **For each guest:** 4 CPUs, 4 GiB of memory and a disk that grows as it fills, up to 40 GB. The cloud images
+  take about half a GB each in the cache, and the guests fetch their distribution's packages from its servers.
+- **With the card** (`test/gpu.sh`), in place of the stand-in: the IOMMU switched on (VT-d or AMD-Vi, in the
+  firmware and for the kernel); the host's NVIDIA driver with `nvidia-smi`; a card that drives no display of the
+  host and that nothing on the host uses, so the host's own `basalt` service is stopped first; NVIDIA's
+  installer for the guest (the `.run` file); a model folder as a volume in the pool; and 12 CPUs and 32 GiB of
+  memory for the guest.
+  [Tests on the supported distributions](#tests-on-the-supported-distributions) has the variables and the volume.
+
+### To lint, and to use make
+
+- **Lint** (`make lint`): `podman` and, on the first run, the network for the three scanner images. Trivy
+  downloads its checks with every run.
+- **make:** GNU make 4 or newer (4.4.1 here), with `bash`. A target needs what the workflow behind it needs, and
+  `ci-scan` needs `gh`, logged in.
+
+### To release
+
+- **Every command:** `git` and the GitHub CLI `gh`, logged in to an account that may push to `main` and start
+  workflows. The working tree has to be on `main`, clean and not behind `origin/main` for a new packaging version.
+- **`publish` and `dry-run`** need nothing more here: GitHub builds.
+- **`install`** needs `podman` as well, and what running the service needs.
+- **`local`** builds, tests and publishes from this machine, so it needs everything of
+  [the build](#to-build-the-image) and of [both test suites](#to-run-basalts-tests), the card included, and:
+  - `jq`;
+  - the CUDA devel image of the newest gh- release (13.0.2 at Basalt 0.10.0) as well as the build's own: the
+    engine tests run on that release's image first, as the baseline;
+  - gh's `write:packages` scope, to push the image: `gh auth refresh -s write:packages`;
+  - the Basalt checkout clean, with its HEAD pushed to the main of its origin on GitHub.
+
+## make
+
+`make` alone lists every target with its arguments, and `make -n TARGET` shows the command a target would run and
+runs nothing. A target runs one script with the values of the variables below; the script is the interface this
+document describes, and `make` adds nothing to it.
+
+| Target | Runs |
+| --- | --- |
+| `build` | `./build.sh` |
+| `check` | `./install.sh --check` |
+| `install` | `./install.sh --image IMAGE --now OPTIONS` |
+| `get` | `./get.sh OPTIONS` |
+| `start`, `stop`, `restart`, `status` | `systemctl --user <the same> basalt` |
+| `logs` | `journalctl --user -u basalt -f` |
+| `test` | `test-server`, then `test-engine` |
+| `test-server` | `test/image.sh IMAGE PYTEST_ARGS` |
+| `test-engine`, `test-engine-cpu`, `test-engine-gpu` | `test/engine.sh IMAGE all`, `cpu` or `gpu`, then `CTEST_ARGS` |
+| `test-guests` | `test/run.sh GUEST`, with `--keep` where `KEEP=yes` |
+| `test-guest-gpu` | `test/gpu.sh GUEST`, with `--keep` where `KEEP=yes` |
+| `guests-fetch`, `guests-list`, `guests-purge` | `test/vm.sh fetch GUEST`, `list`, `purge` |
+| `lint` | `lint-shell` (ShellCheck), `lint-containerfiles` (Hadolint) and `lint-repo` (Trivy), each in its image |
+| `release-publish`, `release-local` | `./release.sh publish VERSION`, `./release.sh local VERSION` |
+| `release-dry-run` | `./release.sh dry-run --branch BRANCH` |
+| `release-install` | `./release.sh install RELEASE` |
+| `ci-scan` | `gh workflow run code-scan.yml --ref BRANCH` |
+| `help` | the list; what `make` alone does |
+
+The variables, with the defaults the `Makefile`'s first part sets. Another value for one run goes on the command
+line (`make test IMAGE=ghcr.io/devitops-com/basalt:gh-v0.5.1_basalt-v0.9.0`):
+
+| Variable | Default | For |
+| --- | --- | --- |
+| `BASALT_SRC` | `~/git/basalt` | the Basalt checkout: the build, the tests, `release-local` |
+| `BASALT_MODELS` | `qwen4exp` | the build, and the engine tests of an image built here |
+| `IMAGE` | `localhost/basalt:latest` | the image the test targets and `install` act on, by its whole name |
+| `BASELINE` | none | the engine tests: an image tested before, whose failures count as Basalt's |
+| `STOP_SERVICE` | `yes` | the GPU-labelled engine tests: stop the `basalt` service for them and start it again |
+| `MODEL_DIR` | none | the engine tests: a folder of model packs for the few tests that name one |
+| `PYTEST_ARGS`, `CTEST_ARGS` | none | arguments for pytest (in place of its default ones) and for ctest (added) |
+| `GUEST` | `all` | the guest tests: releases of `test/matrix.tsv`; one release for `test-guest-gpu` |
+| `KEEP` | `no` | the guest tests: `yes` leaves the guests there |
+| `OPTIONS` | none | `install`, `get`: more options for the script |
+| `VERSION` | none, and required | `release-publish`, `release-local`: the packaging version, vX.Y.Z |
+| `BASALT_RELEASE` | Basalt's newest | `release-publish`, `release-dry-run`: `--basalt-release` |
+| `RELEASE` | `latest` | `release-install` |
+| `BRANCH` | `main` | `release-dry-run`, `ci-scan` |
+| `INSTALL`, `YES` | `no` | `yes` gives `release.sh` its `--install` and `--yes` |
+| `SHELLCHECK_IMAGE` | `docker.io/koalaman/shellcheck:stable` | `lint-shell` |
+
+Three things differ from running the scripts by hand:
+
+- `STOP_SERVICE` is `yes` here and `no` in `test/engine.sh`. So `make test` and `make test-engine-gpu` stop the
+  running service for the 12 to 16 minutes of the GPU-labelled half; `STOP_SERVICE=no` has them refuse instead.
+- A variable of a script that is not in the table reaches the script all the same:
+  `make build PULL=newer BUILD_JOBS=8`. `IMAGE` is the exception: for `make` it is a whole image name, and
+  `build.sh`'s own `IMAGE`, a name without a tag, is not set through `make`.
+- The targets run one after the other, whatever `-j` says.
+
+## install.sh
+
+`install.sh` writes the two Quadlet units into `~/.config/containers/systemd`, has systemd read them, and with
+`--now` starts the service. `get.sh` ends by running the `install.sh` of the release it installs, which it keeps
+in `~/.local/share/basalt-podman/<release>/` with the unit templates. From a checkout, with an image built here,
+on a machine that has a model folder and a key file already (a run of `get.sh` leaves both; `install.sh` makes
+neither):
 
 ```sh
-./build.sh                                                  # compile Basalt's HEAD into the image (the checkout must
-                                                            # be clean, or FORCE=1 — the image holds HEAD only either way)
-./install.sh --api-key-file ~/.config/basalt/api-key --now  # first install: write the units, check the network, start
-systemctl --user status basalt
-journalctl --user -u basalt -f          # the server's console; the engine log is in ~/.cache/basalt/<model id>/
-systemctl --user stop basalt
+./build.sh                                                  # compile Basalt's HEAD into the image
+./install.sh --api-key-file ~/.config/basalt/api-key --now  # write the units, check the network, start
 ```
 
-`install.sh` saves its options in `~/.config/basalt-podman/install.conf`; a later run takes every option it is not
-given from there, so after a rebuild a plain `./install.sh --now` keeps the model folder, the published address, the
-host names and the API key. Only `--no-api-key` removes the key. The image is not saved: each run takes `--image` or
-the local build, `localhost/basalt:latest` (`./release.sh install` passes the release's image).
-
-The API: `http://<address>:8080/v1` (OpenAI and Anthropic), the stats page at `http://<address>:8080/`. Use the
-machine's LAN address (`ip -br addr`) where its host name does not resolve to it on the clients.
-
-`install.sh` options (each but `--image` defaults to the last install's value, else to the default shown):
+It takes the options that `get.sh` hands on to it, with the same meaning and defaults
+([README.md](README.md#install)): `--model-dir`, `--cache-dir`, `--publish`, `--allowed-host`, `--api-key-file`
+and `--no-api-key`. Two things differ. The model folder must hold a `basalt_config.json` already. And without
+`--api-key-file` it installs no key, where `get.sh` makes one: it warns of that, unless the API is published for
+this machine only ([SECURITY.md](SECURITY.md#the-api)). The file it is given must exist and hold a key. Its own
+options:
 
 | Option | Default | |
 | --- | --- | --- |
-| `--model-dir DIR` | `~/.local/share/basalt` | mounted read-only at `/models`; must hold `basalt_config.json` ([`get.sh`](README.md#install) makes the folder, with a model and a config) |
-| `--cache-dir DIR` | `~/.cache/basalt` | mounted read-write |
-| `--publish ADDR:PORT` | `0.0.0.0:8080` | `127.0.0.1:8080` for this machine only |
-| `--allowed-host NAME` | `uname -n`, `uname -n`.local | names clients use for this machine; only checked without an API key (IPs always pass Basalt's Host check) |
-| `--api-key-file FILE` | none | require the key on FILE's first line on `/v1/*`, `/metrics` and `/api/*` (Basalt takes keys only on its command line) |
-| `--no-api-key` | | remove the saved key: the API is then open to anyone who can reach it |
-| `--image REF` | `localhost/basalt:latest` | the units name its image ID, so a rebuild changes nothing until `install.sh` runs again |
-| `--now` | | recreate the networks, check that `basalt-internal` is internal, (re)start (waits for the model) |
-| `--check` | | check the host (podman 5.0.0 or newer and its Quadlet generator, the systemd user session, the user's subordinate IDs, SELinux's leave for containers to use devices) and change nothing |
+| `--image REF` | `localhost/basalt:latest` | the image to run. The units name its image ID, so a rebuild changes nothing until `install.sh` runs again |
+| `--now` | | make the network again, check that it is internal, and start or restart the service, which waits for the model |
+| `--check` | | check the host and change nothing: podman 5.0.0 or newer with its Quadlet generator, the systemd user session, the user's subordinate IDs, SELinux's leave for containers to use devices |
 
-Without `--now` the units are rewritten but running services keep their old settings until restarted; the script
-prints the command.
+Without `--now` the units are written again but a running service keeps its old settings until it is restarted;
+the script prints the command.
 
-`build.sh` reads `BASALT_SRC` (default `~/git/basalt`; HEAD is the image's source — uncommitted changes stay out, and
-the script refuses a dirty tree unless `FORCE=1`), `BASALT_TARBALL` and `BASALT_TARBALL_COMMIT` (build from a Basalt
-release archive instead; the release workflow's way), `BASALT_MODELS` (`qwen4exp`; `all` or a `;` list, see Basalt's
-`cmake/models.cmake`), `BUILD_JOBS` (parallel compile jobs; default Ninja's, CPU threads + 2), `CUDA_IMAGE` (builder
-and CUDA libraries, default `docker.io/nvidia/cuda:13.1.2-devel-ubuntu24.04`; a release archive needs Basalt's
-runtime image), `DEBIAN_IMAGE` (the build stages, default `docker.io/library/debian:trixie-slim`), `DISTROLESS_IMAGE`
-(the runtime, default `gcr.io/distroless/cc-debian13:latest`), `UV_VERSION` (`0.13.13`),
-`PYTHON` (`3.14.10`; a release archive needs Basalt's), `IMAGE` (`localhost/basalt`; another name needs
-`install.sh --image`), `VERSION` (the tag and version label; default `git describe` of this repository), `REFRESH`
-(default the UTC date; a new value re-resolves a source build's newest Python packages), `PULL` (`never`; `newer` takes
-the bases' updates, which is how the runtime's fixes arrive), `IMAGE_SOURCE` (the source label), `TARGET` (`runtime`;
-`test` builds the image plus Basalt's test tools as `<image>-test`) and `FORCE=1`. It lists older tags and the untagged leftovers of
-rebuilds; remove them with `podman rmi` once no unit uses them (`install.sh` prints the ID the units run).
+`install.sh` saves its options in `~/.config/basalt-podman/install.conf`, and a later run takes every option it is
+not given from there. So after a rebuild a plain `./install.sh --now` keeps the model folder, the published
+address, the host names and the API key. The image is not saved: each run takes `--image`, or the local build.
+These files, and the ones under `~/.local/share`, are under `XDG_CONFIG_HOME` and `XDG_DATA_HOME` where those
+are set.
+
+It fits the units to the host: the `z` option on the mounts where SELinux is on, and no restart back-off on a
+systemd before 254. It also takes away what an earlier version of these units left behind: the `basalt-forward`
+container and the `basalt-edge` network.
 
 ## Build
 
-`./build.sh` stages the Basalt source as `basalt.tar.gz` and assembles the image in four stages, all inside podman
-(`podman build --format docker`: the OCI format would ignore the Containerfile's `SHELL`).
-Locally that source is a git archive of the Basalt checkout's HEAD (byte-identical for a given commit, so an unchanged
-commit keeps the compile cached); the release workflow passes Basalt's official release archive instead
+`./build.sh` stages the Basalt source as `basalt.tar.gz` and assembles the image in four stages, all inside
+podman (`podman build --format docker`: the OCI format would ignore the Containerfile's `SHELL`). Built here, the
+source is a git archive of the Basalt checkout's HEAD, the same bytes for a given commit, so an unchanged commit
+keeps the compile cached. The release workflow passes Basalt's official release archive instead
 (`BASALT_TARBALL`).
 
-1. **pyvenv** — `debian:trixie-slim`. Downloads the pinned uv release from GitHub and verifies it against the checksum
-   asset published beside the tarball (the release is immutable on GitHub), installs the CPython (`3.14.10` here;
-   Basalt's for a release archive), and builds the server's venv from Basalt's own list of its packages
-   (`pyproject.toml` and `uv.lock`; `requirements.txt` before Basalt 0.8.0): from a release archive with its exact
-   pins, as Basalt's release has them; from the source with each listed package at its newest release
-   (`PYTHON_PINS=newest`, resolved again daily with `REFRESH`). From 0.8.0 on `basalt serve` checks the venv against
-   `uv.lock` before it starts and refuses any other version, so the venv is the one `uv sync --locked` makes, as
-   Basalt's own build makes it; for the newest packages the lock is resolved again first (see [Python](#python)) and
-   the image carries that lock in place of Basalt's. The installed versions are recorded in the image
-   as `/opt/basalt/.venv/requirements.installed.txt`. pip goes: python-build-standalone's CPython ships it (with
-   libraries it vendors, an old setuptools among them), but uv builds the venv and nothing in the image installs
-   packages. It comes first, so a network failure stops the build before the compile. The uv binary itself stays out
-   of the final image.
-2. **builder** — from the source: `nvidia/cuda:13.1.2-devel-ubuntu24.04`; unpacks the archive (a stand-in `git` lets
-   Basalt stamp the real commit, the one `build.sh` archived), configures and builds as Basalt's release workflow
-   does (`Release`, no tests, the default target, and from Basalt 0.8.0 on `-DBASALT_PYTHON_ENV=OFF` and
-   `-DBASALT_CUDA_RUNPATH=OFF`: the venv is the pyvenv stage's work, and the programs get no RUNPATH of the build's
-   CUDA folder; `-DBASALT_MODELS=qwen4exp` by default) and packs the tree with
-   Basalt's own `tools/package_release.py`. From a release archive: Basalt's CUDA runtime image (e.g.
-   `nvidia/cuda:13.0.2-runtime-ubuntu24.04`); unpacks the archive as it is. Either way `/out` gets Basalt's release
-   layout — `bin`, `serve` (without its tests), three tools, `data`, `docs` (without its web-only folders), the
-   licences — and the CUDA libraries the engine needs, from this stage's CUDA image: cuBLAS (linked before Basalt
-   0.8.0; from 0.8.0 on the engine loads it by name on first use) and, only where a program links it, the CUDA runtime
-   (from 0.8.0 on it is inside the programs). The compile tree is deleted within the same step and never lands in a
-   layer.
-3. **rootfs** — `debian:trixie-slim`. Lays out what the runtime gets besides the copies: the writable HOME, `/models`
-   and the CUDA libraries in the multiarch library directory (distroless has no `ldconfig`; the loader searches that
-   directory by default).
-4. **runtime** — `gcr.io/distroless/cc-debian13`: Debian 13's libc, libgcc, libstdc++, OpenSSL, zlib, zstd, CA
-   certificates and time zones, and nothing else: no shell, no package manager, no Debian package added. Copies the
-   tree, the CUDA libraries and the venv with its interpreter from the other stages; byte-compiles the Python; runs
-   `image-check.py` in the image (every library each executable links resolves, cuBLAS loads by name, the engine
-   starts, the venv imports every package Basalt lists and, where Basalt has a `uv.lock`, holds exactly the versions
-   it pins — Basalt's own check, the one `basalt serve` makes before it starts — with `pyproject.toml` pinning the
-   same: the build fails otherwise); stamps the
-   version and commit labels; sets the default user
-   to `nobody`. Every step here is in exec form, and the health checks are too (no `/bin/sh`). No FFmpeg: Basalt's
-   video input is optional and stays off (see [Notes](#notes)).
-
-A fifth stage, **test**, is not the image: the runtime plus pytest and pytest-xdist and the two programs some of
-Basalt's server tests start (Node.js, for the console page's scripts, and `openssl`, for a test certificate; a stage
-of their own, **testtools**, fetches them, and a build of the image skips it), for `release.sh` to run Basalt's
-server tests in the image it releases, as Basalt's CI runs them (`TARGET=test ./build.sh` builds it).
-
-What re-runs when (with the stage caches kept): any change to a tracked Basalt file re-runs the compile; changing
-`BASALT_MODELS` or `BUILD_JOBS` re-runs only the compile; `UV_VERSION`, `PYTHON` or Basalt's package list (`uv.lock`
-with `pyproject.toml`, or `requirements.txt`) re-run the venv steps; a new commit of this repository re-runs only the final label step; the first build of each UTC day re-runs the
-venv steps of a source build (the newest packages; `REFRESH`, default the date), so a cached image is at most a day
-behind PyPI's releases; everything else hits cached layers. The tag
-is this repository's (`VERSION`, a release tag, else `git describe`: `v0.1.0`, `v0.1.0-3-g1a2b3c4` between versions,
-`-dirty` with local changes), so a rebuild after a Basalt update keeps a describe tag and moves it and `latest` to the new image, leaving the old
-one untagged — which is why `install.sh` pins the units to the image ID. Basalt's version and commit are in the
-`com.devitops.basalt.version` and `.commit` labels.
-
-Pinned, not reproducible: the bases are tags (the release workflow records their digests in the release notes), the
-build stages' apt packages are whatever the distributions serve at build time, and nvcc output differs between builds
-of the same commit. Security fixes for the runtime's packages come with a newer distroless base, which Google rebuilds
-as Debian publishes them: `PULL=newer` takes it (the release workflow and `release.sh local` always do; a plain local
-build keeps the base it has).
-
-Rebuild after a Basalt change:
-
 ```sh
-git -C ~/git/basalt pull                 # or commit / switch to what you want built
+git -C ~/git/basalt pull                 # or commit, or switch to what you want built
 ./build.sh                               # HEAD must be clean; FORCE=1 builds HEAD without the changes
-./install.sh --now                       # pin the units to the new image (keeping the saved options) and restart
+./install.sh --now                       # pin the units to the new image, keeping the saved options, and restart
 ```
+
+### Variables
+
+| Variable | Default | |
+| --- | --- | --- |
+| `BASALT_SRC` | `~/git/basalt` | the Basalt checkout. Its HEAD is the image's source: uncommitted changes stay out, and the script refuses a tree that has some |
+| `FORCE` | | `1` builds HEAD all the same, without the changes |
+| `BASALT_TARBALL`, `BASALT_TARBALL_COMMIT` | | build from a Basalt release archive instead, as the release workflow does; the commit is for the image's label |
+| `BASALT_MODELS` | `qwen4exp` | the architectures compiled into the engine: `all`, or a list with `;` between (Basalt's `cmake/models.cmake`) |
+| `BUILD_JOBS` | the CPU's threads + 2 | parallel compile jobs |
+| `CUDA_IMAGE` | `docker.io/nvidia/cuda:13.1.2-devel-ubuntu24.04` | the builder, and where the CUDA library comes from; a release archive needs Basalt's runtime image |
+| `DEBIAN_IMAGE` | `docker.io/library/debian:trixie-slim` | the base of the other build stages |
+| `DISTROLESS_IMAGE` | `gcr.io/distroless/cc-debian13:latest` | the runtime |
+| `UV_VERSION` | `0.14.0` | the uv release that builds the venv |
+| `PYTHON` | `3.14.11` | the CPython version; a release archive needs Basalt's |
+| `PULL` | `never` | `newer` takes the base images' updates |
+| `REFRESH` | the UTC date | a new value has a source build resolve the newest Python packages again |
+| `IMAGE` | `localhost/basalt` | the image's name; another one needs `install.sh --image` |
+| `VERSION` | `git describe` of this repository | the tag and the version label |
+| `IMAGE_SOURCE` | this repository | the source label |
+| `TARGET` | `runtime` | `test` builds the image plus Basalt's test tools, as `<image>-test:<tag>` |
+| `NODE_VERSION` | `26.15.0` | the test image's Node.js |
+
+After a build the script lists older tags and the untagged leftovers of rebuilds. Remove them with `podman rmi`
+once no unit uses them; `install.sh` prints the ID the units run.
+
+### The stages
+
+1. **pyvenv**, on `debian:trixie-slim`. Downloads the pinned uv release from GitHub and verifies it against the
+   checksum published beside it, installs the CPython, and builds the server's venv from Basalt's own list of its
+   packages (`pyproject.toml` and `uv.lock`): from a release archive with Basalt's exact pins, from the source
+   with each listed package at its newest release ([Python](#python)). `basalt serve` checks the venv against
+   `uv.lock` before it starts and refuses any other version, so the venv is the one `uv sync --locked` makes. The
+   installed versions are recorded in the image as `/opt/basalt/.venv/requirements.installed.txt`. pip is removed:
+   python-build-standalone's CPython ships it, but uv builds the venv and nothing in the image installs packages.
+   This stage comes first, so that a network failure stops the build before the compile.
+2. **builder**. From the source, on `nvidia/cuda:13.1.2-devel-ubuntu24.04`: unpacks the archive (a stand-in for
+   `git` lets Basalt stamp the commit that `build.sh` archived), configures and builds as Basalt's release
+   workflow does (`Release`, no tests, `-DBASALT_PYTHON_ENV=OFF`, `-DBASALT_CUDA_RUNPATH=OFF`, and
+   `-DBASALT_MODELS=qwen4exp` by default) and packs the tree with Basalt's own `tools/package_release.py`. From a
+   release archive, on Basalt's CUDA runtime image (`nvidia/cuda:13.0.2-runtime-ubuntu24.04` at Basalt 0.10.0):
+   unpacks the archive as it is. Either way the result is Basalt's release layout (`bin`, `serve` without its
+   tests, three tools, `data`, `docs` without its web-only folders, the licences) and cuBLAS from this stage's
+   CUDA image. The compile tree is deleted within the same step and never lands in a layer.
+3. **rootfs**, on `debian:trixie-slim`. Lays out what the runtime gets besides the copies: the writable HOME,
+   `/models`, and the CUDA library in the multiarch library folder, which the loader searches by default
+   (distroless has no `ldconfig`).
+4. **runtime**, on `gcr.io/distroless/cc-debian13`
+   ([what it holds, and what it leaves out](SECURITY.md#the-image)). Copies the tree, the CUDA library and the
+   venv with its interpreter from the other stages, compiles the Python to bytecode, and runs
+   `image/image-check.py` in the image. The build fails unless every library each program links resolves, cuBLAS
+   loads by name, the engine starts, the venv imports every package Basalt lists and holds exactly the versions
+   `uv.lock` pins, and `pyproject.toml` pins the same. Then it stamps the version and commit labels and sets the
+   default user to `nobody`. Every step here is in exec form, and the health checks are too: there is no
+   `/bin/sh`.
+
+A fifth stage, **test**, is not the image: it is the runtime plus pytest, pytest-xdist, safetensors and the two
+programs that some of Basalt's server tests start, Node.js and `openssl`, which a stage of their own
+(**testtools**) fetches. A build of the image skips both; `TARGET=test ./build.sh` builds them.
+
+### What runs again, and when
+
+With the stage caches kept:
+
+- a change to any tracked file of Basalt runs the compile again;
+- `BASALT_MODELS` or `BUILD_JOBS` run only the compile again;
+- `UV_VERSION`, `PYTHON` or Basalt's package list run the venv steps again;
+- the first build of each UTC day runs the venv steps of a source build again (`REFRESH`), so a cached image is
+  at most a day behind PyPI;
+- a new commit of this repository runs only the final label step again;
+- everything else comes from the cache.
+
+The tag is this repository's: `VERSION`, else `git describe` (`v0.5.1`, `v0.5.1-3-g1a2b3c4` between versions,
+`-dirty` with local changes). A rebuild after a Basalt update therefore keeps the tag and moves it, with `latest`,
+to the new image, leaving the old one untagged, which is why `install.sh` pins the units to the image ID.
+Basalt's version and commit are in the image's `com.devitops.basalt.version` and `.commit` labels;
+`org.opencontainers.image.version` and `.revision` are this repository's.
+
+The build names the version of every tool it uses, but two builds of one commit do not give the same image byte
+for byte. [SECURITY.md](SECURITY.md#fixed-versions-but-no-identical-rebuild) says what is fixed, what is not, and
+what that means for verifying a release; how fixes reach the image is [there as well](SECURITY.md#updates).
+
+`build.sh` can still build a Basalt before 0.8.0, from its `requirements.txt` and with the CUDA runtime beside
+cuBLAS. `get.sh` installs none, and the rest of this document describes Basalt 0.8.0 and later.
 
 ## Python
 
-Images built here (plain builds and rel- releases) use CPython 3.14.10 from uv. That is this project's choice: Basalt
-itself supports Python 3.12 and newer, and its CI and its release build use 3.12. The version must not change Basalt's
-behaviour, and checked against Basalt 354868317e (2026-12-11) it does not: every Python suite Basalt's CI runs — the
-server's 2,034 tests, the tool tests, the converter's 425 tests, the migration tests — gives the same result on 3.14.10
-(the image's own interpreter, plus the host for the 16 server tests that need Node.js, `openssl` or a LAN address the
-container lacks) as on 3.12. gh- releases use the Python of Basalt's own release build (3.12 at v0.7.3), read from
-Basalt's release workflow, as they use its CUDA, and Basalt's exact package pins. Images built here take each package
-Basalt lists at its newest release instead (another Python anyway): Basalt's pins can lag behind security fixes (its
-`pillow==12.3.0` has 43 known vulnerabilities fixed in 13.0.0). The image records what it installed in
-`/opt/basalt/.venv/requirements.installed.txt`; the server tests below are the check that the newer packages still
-suit Basalt. From 0.8.0 on Basalt pins its packages in `uv.lock`, and `basalt serve` starts only with exactly the
-versions `/opt/basalt/uv.lock` pins. So an image built here resolves that lock again, for the newest releases and for
-its own Python alone (`requires-python` becomes `==3.14.*`, which gives one version of each package), pins each
-package in `pyproject.toml` at the version it got, as Basalt keeps that file, and carries those two files in place of
-Basalt's: the lock in the image is the one its venv was made from.
+Images built here (plain builds and rel- releases) use CPython 3.14.11 from uv. That is this project's choice:
+Basalt supports Python 3.12 and newer, and its CI and its release build use 3.12. The version must not change
+Basalt's behaviour. Checked against Basalt 354868317e on 2026-12-11, with 3.14.10, it does not: every Python suite
+that Basalt's CI runs (the server's tests, the tool tests, the converter's tests, the migration tests) gave the
+same result as on 3.12. 3.14.11 is the same series with its security fixes; the server's tests ran on it on
+2026-12-19, with the result they have on 3.14.10.
 
-After a Basalt update, run its server tests in the image, as Basalt's CI runs them (`pytest serve/tests -n auto
---dist worksteal`, with Basalt's `conftest.py`), without network; about half a minute for its roughly 2,500 tests.
-The test stage is the image plus pytest, pytest-xdist, Node.js (`NODE_VERSION`, default 26.15.0, the official build,
-verified against the checksums published with it) and `openssl`, so the tests that start those two run in it too;
-the tests that still skip there need a LAN address or IPv6 (the run has no network), a model pack, the `openai`
-package or Windows. `release.sh local` does the same before every rel- release:
+gh- releases use the Python of Basalt's own release build (3.12 at Basalt 0.10.0), read from Basalt's release
+workflow, as they use its CUDA, and Basalt's exact package pins.
 
-```sh
-./build.sh                    # localhost/basalt:<tag>, from the Basalt checkout's HEAD
-TARGET=test ./build.sh        # localhost/basalt-test:<tag>, on top of that image
-./test-image.sh <tag>         # the tests; arguments after the tag go to pytest in place of its default ones
-```
+Images built here take each package Basalt lists at its newest release instead: Basalt's pins can lag behind
+security fixes ([SECURITY.md](SECURITY.md#python-packages)). Basalt pins its packages in `uv.lock`, and
+`basalt serve` starts only with exactly the versions `/opt/basalt/uv.lock` pins. So an image built here resolves
+that lock again, for the newest releases and for its own Python alone (`requires-python` becomes `==3.14.*`, which
+gives one version of each package), pins each package in `pyproject.toml` at the version it got, as Basalt keeps
+that file, and carries those two files in place of Basalt's: the lock in the image is the one its venv was made
+from. Basalt's tests, below, are the check that the newer packages still suit Basalt.
 
-`test-image.sh` is where the tests get their Basalt from, and it keeps to one rule: a test uses no program of Basalt
-but the ones that have just been built to be tested. The tests are the checkout's, and a checkout can hold the
-programs of an earlier build (`bin/`, `build/`), which two of the tests take for the built engine and would judge
-in place of the image's. So the script refuses an image that holds another commit than the checkout is at; it gives
-the tests an export of that commit (`git archive HEAD`: the commit's files and nothing else), not the checkout; and
-it puts the image's own programs, copied out of it, into that tree as its `bin/`. The two tests then run, on the
-engine the image holds, where without a `bin/` they would skip.
+## Basalt's tests, in the image
 
-From Basalt 0.8.0 on its tests check the venv against the tree's `uv.lock`, and that lock against its
-`pyproject.toml`: the image's two files stand in for the commit's (a source build resolves the lock again, for the
-newest packages), which `test-image.sh` sees to as well.
+Basalt's test suite has two halves: the server's tests (pytest) and the engine's (ctest). Both run here against an
+image, a published one as well as one built here, and both keep to one rule: **a test uses no program of Basalt
+but the ones of the image under test.** The tests come from the Basalt checkout (`BASALT_SRC`), and a checkout can
+hold the programs of an earlier build, which some tests would take for the built engine and judge in place of the
+image's. So in both halves the tests are those of the commit the image holds (its label names it, and the checkout
+has to have it), taken out of the checkout clean, and the programs they start are the image's.
 
-## CI and releases
+`release.sh local` runs both before it publishes anything.
 
-Two GitHub Actions workflows run on GitHub's own runners:
-
-- **Code scanning** (`.github/workflows/code-scan.yml`): daily (03:17 UTC), on every push to `main` and on pull
-  requests. CodeQL (the workflows and the Python scripts), zizmor (workflow security), Hadolint (the Containerfile;
-  `.hadolint.yaml`), ShellCheck (`build.sh`, `get.sh`, `install.sh`, `release.sh`, `test-image.sh` and the scripts in `test/`) and Trivy (misconfigurations and secrets in
-  the repository, `.trivyignore`; on the daily run also the packages of the newest published image, against that day's
-  vulnerability data). Results go to the repository's Security tab as code scanning alerts; the jobs fail only when a
-  scanner cannot run.
-- **Release** (`.github/workflows/release.yml`): makes gh- releases, below.
-
-### Releases
-
-This repository's version vX.Y.Z is its packaging version: a git tag on one commit, bumped by hand when the packaging
-changes (patch for a fix, minor for a feature, major for a breaking change), not when Basalt changes. A release tag
-names both versions, and there are two kinds. Both kinds of one vX.Y.Z are tags on the same commit of this repository,
-so comparing two such tags on GitHub shows no difference: they differ in the image. Each release page therefore says
-first what it is, in its title and in an "At a glance" table:
-
-| | gh-vX.Y.Z_basalt-vA.B.C | rel-vX.Y.Z_basalt-&lt;commit&gt;[-N] |
-| --- | --- | --- |
-| Basalt | an official release, its `basalt-vA.B.C-linux-x64.tar.gz` unchanged (checked against the sha256 GitHub records for it) | the HEAD of the Basalt checkout (`~/git/basalt`, a clone of a Basalt fork), on its origin's main on GitHub (8 hex digits), compiled here |
-| CUDA, Python | Basalt's release build's (13.0.2 and 3.12 at v0.7.3), read from Basalt's release workflow | 13.1.2 and 3.14.10 (this project's) |
-| Python packages | Basalt's exact pins (`uv.lock`; `requirements.txt` before Basalt 0.8.0) | each package Basalt lists, at its newest release at build time (from Basalt 0.8.0 on with `uv.lock` resolved again for them: see [Python](#python)) |
-| Built | on GitHub's runners, by the release workflow | here, by `build.sh`; Basalt's server tests run in the image before anything is published |
-| Published | `ghcr.io/<owner>/basalt:<tag>` and `latest` (the newest version around Basalt's newest release), SLSA build provenance and SPDX SBOM attestations, a GitHub release ("Latest") with the SBOM, the digest (`image.txt`) and the fixable findings, the git tag | `ghcr.io/<owner>/basalt:<tag>` (not attested, `latest` untouched), a GitHub pre-release with the SBOM, the digest and the fixable findings (scanned here), the git tag |
-| Started | daily (05:41 UTC) for each new Basalt release, by itself; `./release.sh publish` for a new vX.Y.Z | `./release.sh local`; again with the same commits for new security fixes: rebuild `-2`, `-3`, … |
-| For | the official Basalt release, as Basalt built it | keeping up with Basalt's main and with security fixes |
-
-### Where to find the images, and their security status
-
-| | gh- | rel- |
-| --- | --- | --- |
-| Image | `ghcr.io/devitops-com/basalt:gh-vX.Y.Z_basalt-vA.B.C`; `:latest` is the newest gh- | `ghcr.io/devitops-com/basalt:rel-vX.Y.Z_basalt-<commit>[-N]` |
-| Release page | [Releases](https://github.com/devitops-com/basalt-podman/releases): the release marked "Latest" and the others without a pre-release mark | [Releases](https://github.com/devitops-com/basalt-podman/releases): the pre-releases |
-| Security at release time | the release page's "Security at release time": the fixable findings (with a fixed version) as a table, and the count of all | the same section on its pre-release page (scanned here by `release.sh` with the same pinned Trivy) |
-| Security today | the Security tab ([code scanning](https://github.com/devitops-com/basalt-podman/security/code-scanning), tool Trivy, category `trivy-image-gh`): the newest gh- image re-scanned daily, all findings | the same, category `trivy-image-rel`: the newest rel- image re-scanned daily |
-| Every package | `sbom.spdx.json` on the release page, also attested | `sbom.spdx.json` on the pre-release page |
-| Provenance | `gh attestation verify oci://ghcr.io/devitops-com/basalt@<digest> --repo devitops-com/basalt-podman` (`release.sh install` does it) | none: built on a local host, not attested |
-| Run it | `./release.sh install latest` or `install <tag>` | `podman pull <image>@<digest>`, then `./install.sh --image <image>@<digest> --now` (the pre-release page has the command) |
-
-Only fixable findings are tabled on the release pages: the others have no fixed version in their distribution or on
-PyPI yet, so no rebuild could remove them; all findings stay in the Security tab. The two kinds differ by design: a
-gh- image carries Basalt's release exactly as Basalt built it, its Python pins included (so it shows the findings
-those pins have, e.g. `pillow==12.3.0`); a rel- image takes the newest Python packages and Debian's newest fixes
-whenever it is released, and a rebuild (`-2`, `-3`, …) takes the ones that came out since.
-
-The daily run takes the newest vX.Y.Z and Basalt's newest release; if their gh- release does not exist yet, it makes
-it (a Basalt release whose archive is not attached yet is tried again the next day). A gh- release builds the
-vX.Y.Z tag's commit, whatever main holds since; the release and its git tag come after the push and both attestations,
-and `latest` moves last, so a failed run leaves no gh- tag or release behind (a new vX.Y.Z tag that `release.sh`
-pushed stays). If only moving `latest` fails, the release is complete and `latest` stays on the previous one until the
-next release; the workflow's header has the command to move it by hand. A gh- release takes a few minutes: nothing is compiled.
-`release.sh` does every step:
+### The server's tests
 
 ```sh
-./release.sh publish v0.2.0              # new packaging version: tag main's HEAD, release it around Basalt's newest
-./release.sh publish v0.2.0 --basalt-release v0.7.2 --install   # around a given Basalt release; then install it here
-./release.sh local v0.2.0                # rel-v0.2.0_basalt-<HEAD of ~/git/basalt>: build here, push, switch to it
-./release.sh dry-run                     # the GitHub build and scans of main, around Basalt's newest; publishes nothing
-./release.sh install latest              # or a gh- tag: verify both attestations, pull by digest, switch the units
+test/image.sh <tag>           # in localhost/basalt:<tag>; arguments after it go to pytest in place of its own
+test/image.sh ghcr.io/devitops-com/basalt:gh-v0.5.1_basalt-v0.9.0      # a published image, pulled before
 ```
 
-A rel- release always resolves Debian's fixes and the newest Python packages as of that moment (it forces the
-refresh, whatever the day's cache holds; the compile stays cached). Released again with the same two commits, to take
-fixes that came out since, it gets the next rebuild number: `rel-v0.1.0_basalt-6e3452c2-2`, `-3`, …
+They run as Basalt's CI runs them (`pytest serve/tests -n auto --dist worksteal`, with Basalt's `conftest.py`),
+without network: about half a minute for some 2,500 tests. The tests that still skip need a LAN address or IPv6, a
+model pack, the `openai` package or Windows. The script's exit status is pytest's.
 
-`publish` and `local` tag a new vX.Y.Z on main's HEAD (main clean, not behind `origin/main`, the version newer than
-every one so far) and push main with the tags; an existing vX.Y.Z is released as tagged (`local` then needs HEAD to be
-that commit, since it builds this checkout). `local` builds the Basalt checkout as it is (`~/git/basalt`, a clone of a Basalt fork; `BASALT_SRC` names another):
-clean, and its HEAD pushed to the main of its origin on GitHub (GitHub serves other forks' and pull requests' commits
-under a repository's name too: the comparison with its main rules those out). Pull the fork's main from Basalt's first to
-release Basalt's newest commits. It runs Basalt's server tests in the built image against that checkout, without
-network, as Basalt's CI runs them (pytest across all CPUs, about half a minute), and publishes nothing unless they pass. It also needs gh's `write:packages`
-scope (`gh auth refresh -s write:packages`) to push the image. Each shows what it will do and asks first; `publish`
-follows the run to the end (Ctrl-C stops following, not the run). `install` verifies both attestations of the
-release's digest with `gh attestation verify`, pulls that digest and runs the release's own
-`install.sh --image ghcr.io/<owner>/basalt@<digest> --now` with that release's unit templates (the saved install
-options stay; a later `./install.sh --now` goes back to the local `localhost/basalt:latest`).
+- **The test image** is `localhost/basalt-test:<the image's version>`: the image, layer for layer, and on top the
+  [test stage](#the-stages). Where there is none yet, the script builds that stage on top of the image as it is.
+- **The tree** the tests get is an export of the image's commit (`git archive`: the commit's files and nothing
+  else), with the image's own programs, copied out of it, as its `bin/`. The tests that look for the built engine
+  there then run, on the engine the image holds, where without a `bin/` they would skip.
+- **The lock.** Basalt's tests check the venv against the tree's `uv.lock`, and that lock against its
+  `pyproject.toml`: the image's two files stand in for the commit's, since a source build resolves the lock again.
+- **Variables:** `BASALT_SRC`; `UV_VERSION`, for the uv that builds a missing test image (default: the
+  Containerfile's).
 
-Actions are pinned to commit SHAs and the tool images to digests; Dependabot proposes the action updates weekly
-(after a 7-day cooldown). Operational notes:
+### The engine's tests
 
-- On first publish the `basalt` package is private: make it public in the package's settings so `podman pull` and
-  `gh attestation verify` work without a login.
-- The daily run releases without asking; anyone with write access can also start the workflow by hand. A protected
-  environment with reviewers would require an approval per release.
-- GitHub disables scheduled workflows in a public repository after 60 days without activity; re-enable them in the
-  Actions tab.
-- A gh- release pulls Basalt's CUDA runtime image from Docker Hub anonymously (about 1.6 GiB compressed), which counts
-  against Docker Hub's anonymous pull limit for the runner's address.
-- CodeQL's default setup must stay off: it rejects the workflow's own CodeQL analysis.
+```sh
+test/engine.sh <tag>                                                     # both halves, in localhost/basalt:<tag>
+test/engine.sh ghcr.io/devitops-com/basalt:gh-v0.5.1_basalt-v0.9.0 cpu   # the half that needs no card
+test/engine.sh <tag> gpu -R kv_q4_parity                                 # one test: more arguments go to ctest
+BASELINE=ghcr.io/devitops-com/basalt:gh-v0.5.1_basalt-v0.9.0 test/engine.sh <tag>
+```
+
+At Basalt 0.9.0 with every model built these are 437 tests, 202 labelled `cpu` and 235 labelled `gpu`. Basalt's CI
+runs the first kind; its runners have no card, so the second kind runs only where someone has one. On an RTX PRO
+4000 Blackwell the CPU-labelled half takes under a minute and the GPU-labelled half 12 to 16 minutes.
+
+The engine's tests are programs, and a release holds none of them, so they are compiled here. What the rule asks is
+that this build is nothing but the tests:
+
+- the tree is a clean clone of the commit the image holds;
+- it is compiled in the CUDA devel image of the CUDA the image's programs were built with, configured as they
+  were, with the tests on: for a gh- image the CUDA version and the flags of Basalt's own release workflow at that
+  commit (13.0.2 and every model at 0.10.0), for an image built here the Containerfile's (13.1.2,
+  `BASALT_MODELS`). `test/engine/Containerfile.build` is that compile image and `test/engine/compile.sh` what runs
+  in it. The compiled tree is kept for later runs;
+- the programs of Basalt that this build makes are deleted, and the tree's `bin/` holds links to the image's own
+  (`/opt/basalt/bin`), so the tests that start the engine start the image's;
+- the tests run inside the image: the test image (`test/engine/Containerfile`) is the image, layer for layer, and
+  on top the tools the tests start (Kitware's `ctest` and `cmake`, a shell and the usual text tools, `git`,
+  `readelf`, `cuobjdump`), each added only where the image has no file of that name. The CUDA library, the C and
+  C++ libraries and the Python in use are the image's.
+
+A few tests name a model pack under the tree's `models/` and are skipped without it; one is for AVX-512 and runs
+only on a CPU that has it. Skipped tests are listed and do not fail the run.
+
+| Variable | Default | |
+| --- | --- | --- |
+| `BASALT_SRC` | `~/git/basalt` | the Basalt checkout |
+| `BASALT_MODELS` | `qwen4exp` | for an image built here: the models it was built with |
+| `CUDA_IMAGE` | read from the image's kind, as above | another CUDA devel image to compile in |
+| `MODEL_DIR` | | a folder of model packs, mounted as the tree's `models/` |
+| `STOP_SERVICE` | `no` | `yes` stops the `basalt` service for the GPU-labelled half and starts it again; otherwise a running service is a reason to refuse |
+| `BASELINE` | | another image, tested before: a test that fails in both does not fail this run |
+| `REUSE` | `no` | `yes` shows the results kept for this very image and does not run the half again |
+| `WORK` | `~/.cache/basalt-podman/engine-test` (under `XDG_CACHE_HOME` where that is set) | where the trees, the logs and the results are kept, a folder for each image version |
+| `JOBS` | the CPU's threads | parallel compile jobs |
+
+The results are kept in that folder as `results-cpu.tsv` and `results-gpu.tsv`, a line for each test with its name
+and what became of it; a run with ctest arguments of its own writes `results-<half>.partial.tsv` instead.
+
+**The baseline.** A gh- image is Basalt's release as Basalt built it, so it tells Basalt's faults from this
+packaging's: with `BASELINE`, a test that fails in both images does not fail the run, and one that fails in the
+other image alone does (the newer CUDA, the newer Python packages, the build here). `release.sh local` runs the
+suite on the newest gh- release once, keeps its results, and publishes a rel- release only if no engine test fails
+that passes there.
+
+### Results
+
+`test/results/` holds what both suites and the benchmarks gave for the images of a packaging version:
+[v0.5.1](test/results/v0.5.1.md) compares `gh-v0.5.1_basalt-v0.9.0` with `rel-v0.5.1_basalt-fecbc866`.
 
 ## Tests on the supported distributions
 
 `install.sh` and `get.sh` are tested on every release that [HOSTS.md](HOSTS.md#supported-distributions) lists, in
-guests of the development machine: one libvirt guest per release, made from the release's cloud image and thrown
-away afterwards. The scripts are in `test/`; `test/matrix.tsv` names the releases.
+guests of the development machine: one libvirt guest for each release, made from the release's cloud image and
+thrown away afterwards.
 
 ```sh
 test/run.sh all                 # every release, against the stand-in: no GPU needed, about 10 minutes a release
 test/run.sh fedora45 --keep     # one release; --keep leaves the guest (test/vm.sh ssh fedora45 bpadmin)
 test/gpu.sh rocky9              # one release with this host's GPU handed to the guest: the real image and a model
-test/vm.sh purge                # take away every guest and volume the tests made (all are named bp-*)
+test/vm.sh purge                # take away every guest and volume the tests made
 ```
 
-They need libvirt with KVM (`virsh`, `virt-install`, membership of the `libvirt` group; no `sudo`), `qemu-img`,
-`cloud-localds`, `jq` and OVMF. `test/vm.sh` says what it makes and where; the downloads go to
-`~/.cache/basalt-podman-test`.
+| File | What it does |
+| --- | --- |
+| `test/run.sh NAME... \| all [--keep]` | the test against the stand-in, in a fresh guest of each named release; its log goes to the cache as `logs/NAME.log`, and its exit status is 0 when every check of every release passed |
+| `test/gpu.sh NAME [--keep]` | the test with the card, in one guest |
+| `test/vm.sh` | makes the guests and takes them away: `fetch NAME...\|all` (download a release's cloud image), `up NAME` (make the guest `bp-NAME`; `--memory MiB`, `--cpus N`, `--disk VOLUME`, `--gpu`), `ssh NAME USER [COMMAND]`, `scp NAME USER FILE... DIR`, `ip NAME`, `list`, `down NAME...\|all`, `purge` |
+| `test/guest.sh` | the part that runs inside a guest: it runs `get.sh` as a user would and makes the checks, a line for each |
+| `test/gpu-guest.sh` | in the guest that has the card: the NVIDIA driver, the NVIDIA Container Toolkit and the CDI specification |
+| `test/lib.sh` | what `run.sh` and `gpu.sh` share |
+| `test/matrix.tsv` | the releases: name, family, cloud image |
+| `test/recipes/` | a family's recipe where HOSTS.md has none to run as it is: podman from source on Ubuntu 24.04 |
+| `test/standin/` | the stand-in image: its Containerfile and the stub that takes the place of `basalt` |
+
+Everything `test/vm.sh` makes in libvirt is named `bp-*`, and it touches nothing else there. The users in a guest
+are `bpadmin`, who has `sudo`, and `bpuser`, who has none and installs the service. The cloud images come from the
+distributions' own servers over HTTPS and are not verified beyond that: they are what a test guest boots, not
+something the host runs.
+
+| Variable | Default | |
+| --- | --- | --- |
+| `BASALT_TEST_BASE` | `localhost/basalt:latest` | the image the stand-in is made from |
+| `BASALT_TEST_CACHE` | `~/.cache/basalt-podman-test` (under `XDG_CACHE_HOME` where that is set) | the downloaded cloud images, the logs, the ssh key made for the guests |
+| `BASALT_TEST_LIBVIRT` | `qemu:///system` | libvirt's connection |
+| `BASALT_TEST_POOL`, `BASALT_TEST_NET` | `default` | libvirt's storage pool and network. Two checks reach for the gateway of libvirt's `default` network (192.168.122.1), so another network needs that address too |
+| `BASALT_TEST_GPU` | | with the card: its PCI functions, every one of its IOMMU group, for example `"02:00.0 02:00.1"` |
+| `BASALT_TEST_DRIVER` | | with the card: NVIDIA's installer for the guest, the `.run` file |
 
 **Against the stand-in** (`test/run.sh`). A guest has no GPU, so the service is installed with two stand-ins: an
-image that is the release image with a stub in place of the `basalt` program (`test/standin/`: the same user, HOME,
-Python and health check; `BASALT_TEST_BASE` names the image it is made from, by default the local build), and a CDI
-specification that names `nvidia.com/gpu=all` as the NVIDIA Container Toolkit's does and hands the container the
-device node `/dev/nvidiactl`, made by hand with no driver behind it. What this tests is everything between the
-distribution and the service: podman, its Quadlet generator, systemd, SELinux, and the two installers; not Basalt,
-and not the NVIDIA driver. In each guest:
+image that is the release image with a stub in place of the `basalt` program (the same user, HOME, Python and
+health check), and a CDI specification that names `nvidia.com/gpu=all` as the NVIDIA Container Toolkit's does and
+hands the container the device node `/dev/nvidiactl`, made by hand with no driver behind it. What this tests is
+everything between the distribution and the service: podman, its Quadlet generator, systemd, SELinux and the two
+installers. It does not test Basalt or the NVIDIA driver. In each guest:
 
 1. the test's administrator runs HOSTS.md's recipe for the family, read out of HOSTS.md itself, so the documented
    commands are the tested ones;
 2. a user without `sudo` runs `get.sh` as README has it, piped into bash. It has to stop while the host is not
    ready, and say why: first where SELinux keeps containers from devices, then where there is no CDI
    specification;
-3. the administrator does those two things, and `get.sh` has to install: it downloads a (one megabyte) model pack,
-   writes the config, makes the key, writes the units and starts the service;
+3. the administrator does those two things, and `get.sh` has to install: it downloads a model pack of one megabyte,
+   writes the configuration, makes the key, writes the units and starts the service;
 4. the installed service is checked: it runs as the user; the model folder is read-only and the cache writable in
    the container, and what it writes is the user's own on the host; the device is there and may be opened; the
    container has no route out, while a container on podman's default network has one; the API wants the key;
    linger is on; a killed server is restarted; the health check has its timer, passes, and fails for a server that
-   hangs; a second run of `get.sh` starts the service anew and keeps the key and the config, with a key file that
-   only its owner may read and with `*` for the host names; a stop gets the time the server needs, and a start
-   waits for the model;
-5. the guest is rebooted, and the API has to answer again before the service's user has logged in; where SELinux is
-   on, it must have refused the service nothing.
+   hangs; a second run of `get.sh` starts the service anew and keeps the key and the configuration, with a key
+   file that only its owner may read and with `*` for the host names; a stop gets the time the server needs, and a
+   start waits for the model;
+5. the guest is rebooted, and the API has to answer again before the service's user has logged in; where SELinux
+   is on, it must have refused the service nothing.
 
-`get.sh` runs unchanged in all of this. A `curl` put before the real one in the guest's `PATH` answers for the three
-things `get.sh` fetches from GitHub (the newest release's name, its `image.txt`, the tag's archive: the working
-tree's `install.sh` and unit templates) and for the pack on Hugging Face (`test/guest.sh`).
+`get.sh` runs unchanged in all of this. A `curl` put before the real one in the guest's `PATH` answers for the
+three things `get.sh` fetches from GitHub (the newest release's name, its `image.txt`, the tag's archive: the
+working tree's `install.sh` and unit templates) and for the pack on Hugging Face.
 
-**With the card** (`test/gpu.sh`). libvirt hands the host's GPU to one guest (PCI passthrough; nothing on the host
-may use the card meanwhile, so the host's own Basalt is stopped first). In the guest the NVIDIA driver comes from
-NVIDIA's installer and the toolkit from NVIDIA's repository (`test/gpu-guest.sh`, by best effort: these are not
-HOSTS.md's recipes), the model folder is a disk made from one on the host, and `get.sh` installs the newest
-release's own image, with the working tree's `install.sh`. Basalt's doctor has to pass, the model has to answer a
-question through the API, and after a reboot it has to answer again without a login. When the card comes back to
-the host it can have another device name than before (`/dev/dri/card2` for `card1`, while a program of the host
-still holds the old node); the host's CDI specification then names a node that is gone, and the host's own Basalt
-does not start until root has written it again (`sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`, the
-toolkit's `nvidia-cdi-refresh` service, or a reboot). `test/gpu.sh` says so when it sees that.
+**With the card** (`test/gpu.sh`). libvirt hands the host's GPU to one guest (PCI passthrough). Nothing on the host
+may use the card meanwhile, so the host's own Basalt is stopped first, and the script refuses while something
+computes on the card or the card drives a display. In the guest the NVIDIA driver comes from NVIDIA's installer
+and the toolkit from NVIDIA's repository (by best effort: these are not HOSTS.md's recipes), the model folder is a
+disk made from one on the host, and `get.sh` installs the newest release's own image, with the working tree's
+`install.sh`. Basalt's doctor has to pass, the model has to answer a question through the API, and after a reboot
+it has to answer again without a login. With `--keep` the guest `bp-NAME-gpu` stays, and keeps the card until
+`test/vm.sh down NAME-gpu`.
+
+The model folder goes into the pool once, as the volume `bp-model.img`; each guest gets a copy-on-write layer
+over it:
+
+```sh
+truncate -s 36G model.img && /usr/sbin/mkfs.ext4 -m 0 -d ~/.local/share/basalt model.img
+virsh -c qemu:///system vol-create-as default bp-model.img 36G --format raw
+virsh -c qemu:///system vol-upload --pool default --sparse bp-model.img model.img
+```
+
+When the card comes back to the host it can have another device name than before (`/dev/dri/card2` for `card1`,
+while a program of the host still holds the old node). The host's CDI specification then names a node that is
+gone, and the host's own Basalt does not start until root has written it again
+(`sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`, the toolkit's `nvidia-cdi-refresh` service, or a
+reboot). `test/gpu.sh` says so when it sees that.
 
 As run on 2026-12-18, on the development machine (an RTX PRO 4000 Blackwell), each in a guest made for the run:
 
@@ -435,19 +600,107 @@ for: what differs between a family's releases is podman and systemd, which the s
 stand-in runs are of the installers as they are in the commit that added this table; the runs with the card were
 made earlier that day, while the installers were still being changed, the last of them (Arch Linux) with these.
 
-## Notes
+## CI and releases
 
-- No video input: the image has no FFmpeg, which Basalt loads at run time only for video; the server starts with
-  `video off` and refuses a video with the reason. FFmpeg's libraries and their dependencies carried most of the
-  image's vulnerable packages.
+Two GitHub Actions workflows run on GitHub's own runners:
 
-- The engine in the image stamps its real Basalt commit (10 characters, as Basalt's own builds), the same commit the
-  image's `com.devitops.basalt.commit` label names; `org.opencontainers.image.version` and `.revision`, like the tag,
-  are this repository's (its version and commit).
-- Settings live in the model folder's `basalt_config.json`, edited on the host; restart `basalt` after a change. The
-  container's command line sets `--config`, `--host 0.0.0.0`, `--port 8080`, `--totals-file` (in the cache),
-  `--allowed-host` and, with a key, `--api-key-file`; they win over the config.
-- The server container's root file system is writable: the NVIDIA CDI hook writes library links into it at start
-  (`ReadOnly=true` makes the hook fail). `/models` stays read-only.
-- Keep the reasoning effort fixed within a long conversation: Qwen4 states it in the first system turn, so a change
-  makes the server read the whole context again.
+- **Code scanning** (`.github/workflows/code-scan.yml`): daily, on every push to `main` and on pull requests. Its
+  scanners, what they read and where their results go are in [SECURITY.md](SECURITY.md#code-scanning);
+  `.github/scripts/shellcheck_sarif.py` turns ShellCheck's findings into the form GitHub takes. `make lint` runs
+  the three scanners that need no GitHub here, before a push.
+- **Release** (`.github/workflows/release.yml`): makes gh- releases, below. `.github/scripts/fixable-findings.jq`
+  makes the table of fixable findings in the release notes, for this workflow and for `release.sh local` alike.
+
+`.github/dependabot.yml`, the pins and how each is updated: [SECURITY.md](SECURITY.md#updates).
+
+### Releases
+
+This repository's version vX.Y.Z is its packaging version: a git tag on one commit, raised by hand when the
+packaging changes (patch for a fix, minor for a feature, major for a breaking change), not when Basalt changes. A
+release tag names both versions, and there are two kinds. Both kinds of one vX.Y.Z are tags on the same commit of
+this repository, so comparing two such tags on GitHub shows no difference: they differ in the image. Each release
+page therefore says first what it is, in its title and in an "At a glance" table.
+
+| | gh-vX.Y.Z_basalt-vA.B.C | rel-vX.Y.Z_basalt-&lt;commit&gt;[-N] |
+| --- | --- | --- |
+| Basalt | an official release, its `basalt-vA.B.C-linux-x64.tar.gz` unchanged (checked against the SHA-256 GitHub records for it) | the HEAD of the Basalt checkout (`~/git/basalt`, a clone of a Basalt fork), on its origin's main on GitHub (8 hex digits), compiled here |
+| CUDA, Python | Basalt's release build's (13.0.2 and 3.12 at Basalt 0.10.0), read from Basalt's release workflow | 13.1.2 and 3.14.11 (this project's) |
+| Python packages | Basalt's exact pins (`uv.lock`) | each package Basalt lists, at its newest release at build time ([Python](#python)) |
+| Built | on GitHub's runners, by the release workflow | here, by `build.sh`; Basalt's server tests and engine tests run in the image before anything is published |
+| Published | `ghcr.io/<owner>/basalt:<tag>` and `latest` (the newest version around Basalt's newest release), attested; a GitHub release ("Latest") with the SBOM, the digest (`image.txt`) and the fixable findings; the git tag | `ghcr.io/<owner>/basalt:<tag>` (not attested, `latest` untouched); a GitHub pre-release with the SBOM, the digest and the fixable findings, scanned here; the git tag |
+| Started | daily (05:41 UTC) for each new Basalt release, by itself; `./release.sh publish` for a new vX.Y.Z | `./release.sh local`; again with the same commits for new security fixes: rebuild `-2`, `-3`, and so on |
+| For | the official Basalt release, as Basalt built it | keeping up with Basalt's main and with security fixes |
+
+What the two kinds mean for trust, the attestations and how to verify them:
+[SECURITY.md](SECURITY.md#releases-and-their-provenance).
+
+### Where to find the images
+
+| | gh- | rel- |
+| --- | --- | --- |
+| Image | `ghcr.io/devitops-com/basalt:gh-vX.Y.Z_basalt-vA.B.C`; `:latest` is the newest gh- | `ghcr.io/devitops-com/basalt:rel-vX.Y.Z_basalt-<commit>[-N]` |
+| Release page | [Releases](https://github.com/devitops-com/basalt-podman/releases): the release marked "Latest" and the others without a pre-release mark | [Releases](https://github.com/devitops-com/basalt-podman/releases): the pre-releases |
+| Run it | `./release.sh install latest` or `install <tag>` | `podman pull <image>@<digest>`, then `./install.sh --image <image>@<digest> --now` (the pre-release page has the command) |
+
+Their findings at release time and today, and their SBOMs:
+[SECURITY.md](SECURITY.md#security-status-of-the-images).
+
+### release.sh
+
+```sh
+./release.sh publish v0.6.0              # new packaging version: tag main's HEAD, release it around Basalt's newest
+./release.sh publish v0.6.0 --basalt-release v0.10.0 --install   # around a given Basalt release; then install it here
+./release.sh local v0.6.0                # rel-v0.6.0_basalt-<HEAD of ~/git/basalt>: build here, push, switch to it
+./release.sh dry-run                     # the GitHub build and scans of main, around Basalt's newest; publishes nothing
+./release.sh install latest              # or a gh- tag: verify both attestations, pull by digest, switch the units
+```
+
+| Command | Options | |
+| --- | --- | --- |
+| `publish vX.Y.Z` | `--basalt-release vA.B.C`, `--install`, `--yes` | a gh- release, by the release workflow; follows the run to the end (Ctrl-C stops the following, not the run), and with `--install` installs the release here |
+| `local vX.Y.Z` | `--yes` | a rel- release, built, tested and published from this machine; `BASALT_SRC` names the Basalt checkout |
+| `dry-run` | `--basalt-release vA.B.C`, `--branch NAME`, `--yes` | the build and the scans of a branch as pushed (default `main`) on GitHub; publishes nothing, and leaves the SBOM and the scan as the run's artifact `sbom-and-scan` |
+| `install [TAG \| latest]` | | verify a gh- release's image, pull it by digest, switch the units to it |
+
+`publish`, `local` and `dry-run` show what they will do and ask first; `--yes` answers. `--help` prints the
+usage.
+
+**The packaging version.** `publish` and `local` tag a new vX.Y.Z on main's HEAD (main clean, not behind
+`origin/main`, the version newer than every one so far) and push main with the tags. An existing vX.Y.Z is
+released as tagged; `local` then needs HEAD to be that commit, since it builds this checkout.
+
+**The daily run** takes the newest vX.Y.Z and Basalt's newest release, and makes their gh- release if it does not
+exist yet (a Basalt release whose archive is not attached yet is tried again the next day). A gh- release builds
+the vX.Y.Z tag's commit, whatever main holds since, and takes a few minutes: nothing is compiled. The release and
+its git tag come after the push and both attestations, and `latest` moves last, so a run that fails leaves no gh-
+tag or release behind (a new vX.Y.Z tag that `release.sh` pushed stays). If only moving `latest` fails, the
+release is complete and `latest` stays on the previous one until the next release; the workflow's header has the
+command to move it by hand.
+
+**`local`** builds the Basalt checkout as it is: clean, and its HEAD pushed to the main of its origin on GitHub
+(GitHub serves other forks' and pull requests' commits under a repository's name too: the comparison with its main
+rules those out). Pull the fork's main from Basalt's first to release Basalt's newest commits. It always resolves
+Debian's fixes and the newest Python packages as of that moment, whatever the day's cache holds; the compile stays
+cached. Then, in the built image, it runs [Basalt's server tests](#the-servers-tests) and
+[its engine tests](#the-engines-tests), both halves, on this machine's card: the `basalt` service stops for the
+GPU-labelled half, about a quarter of an hour. Nothing is published unless the server's tests pass and no engine
+test fails that passes in the newest gh- release's image. Released again with the same two commits, to take fixes
+that came out since, it gets the next rebuild number: `rel-vX.Y.Z_basalt-<commit>-2`, `-3`, and so on.
+
+**`install`** verifies both attestations of the release's digest with `gh attestation verify`, pulls that digest
+and runs the release's own `install.sh --image ghcr.io/<owner>/basalt@<digest> --now` with that release's unit
+templates. The saved install options stay; a later `./install.sh --now` goes back to the local
+`localhost/basalt:latest`. A rel- image is not installed this way: it has no attestation to verify.
+
+### Operational notes
+
+Who can release, and what the workflows may do: [SECURITY.md](SECURITY.md#the-workflows).
+
+- On first publish the `basalt` package is private: make it public in the package's settings so that
+  `podman pull` and `gh attestation verify` work without a login.
+- GitHub disables scheduled workflows in a public repository after 60 days without activity; switch them on again
+  in the Actions tab.
+- A gh- release pulls Basalt's CUDA runtime image from Docker Hub anonymously (about 1.6 GiB compressed), which
+  counts against Docker Hub's anonymous pull limit for the runner's address.
+- CodeQL's default setup must stay off in the repository's settings: it rejects the workflow's own CodeQL
+  analysis.

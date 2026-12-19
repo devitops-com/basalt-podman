@@ -1,5 +1,5 @@
 # Hadolint configuration (read from the working directory by the code-scan workflow and by a local `hadolint
-# Containerfile`).
+# image/Containerfile`).
 ignored:
   # Pin versions in apt-get install: Debian and Ubuntu remove superseded package versions from their archives, so a
   # pinned version stops installing within weeks and breaks every rebuild. The image is pinned by its bases instead

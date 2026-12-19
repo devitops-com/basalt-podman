@@ -5,7 +5,8 @@ under a systemd user unit, serving an OpenAI- and Anthropic-compatible API on po
 
 The image is Basalt's official release, built and attested on GitHub, on a distroless runtime (no shell, no package
 manager). The models are mounted read-only, the container has no route out to any network, and an API key guards the
-API. One command installs all of it, the model included.
+API. One command installs all of it, the model included. [SECURITY.md](SECURITY.md) says what that protects against,
+what it does not, and how to report a problem.
 
 ## Requirements
 
@@ -24,15 +25,20 @@ Software:
   AlmaLinux), Fedora, openSUSE or Arch Linux. [HOSTS.md](HOSTS.md#supported-distributions) lists the releases.
 - Three things that root sets up once, each with its steps in [HOSTS.md](HOSTS.md):
   - **podman** 5.0.0 or newer, from the distribution's packages;
-  - **the GPU for podman's containers**: the NVIDIA driver of the R580 branch or newer (580.95.05 at least), and
-    the NVIDIA Container Toolkit with its CDI specification. The image holds no driver: podman hands the host's GPU
-    and driver libraries to the container through the CDI device `nvidia.com/gpu=all`;
+  - **the GPU for podman's containers**: the NVIDIA driver of the R580 branch or newer (580.95.05 at least; the
+    newest of its branch, for NVIDIA's security fixes), and the NVIDIA Container Toolkit with its CDI
+    specification;
   - on a distribution with **SELinux** (RHEL and its rebuilds, Fedora, openSUSE), its leave for containers to use
-    devices: `sudo setsebool -P container_use_devices on`.
-- `curl`, `tar`, `gzip` and the coreutils.
+    devices.
+- `bash`, `curl`, `tar`, `gzip`, `sed`, `grep`, `find` and the coreutils. A standard installation has them all;
+  a minimal one can lack `curl` and `tar`, which HOSTS.md's steps install with podman.
+- Optional: the GitHub CLI (`gh`), logged in. The installer then verifies where the image comes from
+  ([SECURITY.md](SECURITY.md#what-the-installer-takes-on-trust)).
+- Network access to GitHub, its container registry (ghcr.io) and Hugging Face while installing. The service
+  itself needs none.
 
 The user who installs needs an account on that machine and nothing more: no `sudo`. The installer checks the three
-things above (podman and SELinux before it downloads anything, the GPU before it downloads a model) and names the
+things above (podman and SELinux before it pulls the image, the GPU before it downloads a model) and names the
 one that is missing, and does the rest itself: the systemd user units, linger (so that the service starts at boot
 and not at the user's login; `loginctl disable-linger` undoes it) and, with SELinux, the labels of what the service
 mounts.
@@ -87,11 +93,11 @@ curl -fsSL https://raw.githubusercontent.com/devitops-com/basalt-podman/main/get
 | `--release TAG` | the newest | another release, `gh-vX.Y.Z_basalt-vA.B.C` (Basalt 0.8.0 or later) |
 | `--no-start` | | write the units and do not start the service |
 
+The folders under `~/.config` and `~/.local/share` are under `XDG_CONFIG_HOME` and `XDG_DATA_HOME` where those are
+set.
+
 To read the script before it runs, fetch it first: `curl -fsSLO` the same URL, then `bash get.sh`. What it takes on
-trust: the script, `install.sh` and the unit templates come from this repository over HTTPS. The image is the one the
-release names, by digest, and where the GitHub CLI (`gh`) is installed and logged in, `get.sh` verifies that this
-repository's release workflow built it; it warns where it cannot. The default model pack must have the SHA-256
-written into `get.sh`.
+trust, and how it checks the image and the model pack: [SECURITY.md](SECURITY.md#what-the-installer-takes-on-trust).
 
 ## Use
 
@@ -101,8 +107,10 @@ journalctl --user -u basalt -f          # the server's console
 curl -s http://127.0.0.1:8080/health    # "loaded": true once the model is in
 ```
 
-The API is at `http://<address>:8080/v1`, for OpenAI and Anthropic clients; the model's name is `qwen4`. Clients send
-the first line of `~/.config/basalt/api-key` as the Bearer token:
+The API is at `http://<address>:8080/v1`, for OpenAI and Anthropic clients, and Basalt's stats page at
+`http://<address>:8080/`. From another machine, use this machine's LAN address (`ip -br addr`) where its host name
+does not resolve there. Clients name the model `qwen4` and send the first line of `~/.config/basalt/api-key` as the
+Bearer token:
 
 ```sh
 curl -sS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
@@ -110,22 +118,48 @@ curl -sS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application
   -d '{"model":"qwen4","messages":[{"role":"user","content":"Reply with the word ready."}],"max_tokens":64}'
 ```
 
-The API is plain HTTP: the key and every prompt cross the network unencrypted. On a network you do not trust, publish
-it for this machine only (`--publish 127.0.0.1:8080`) and put what you trust in front of it.
+The API is plain HTTP and, as installed, listens on every address of the machine: [SECURITY.md](SECURITY.md#the-api)
+says what that means and how to narrow it.
 
 To work with it from a coding agent, [CLIENTS.md](CLIENTS.md) has the configuration for Claude Code, Codex, Gemini CLI,
 the DeepSeek Harness, OpenCode and pi.
 
 Basalt's settings are in `basalt_config.json` in the model folder; restart the service after an edit. The installer
 sets a context of 65,536 tokens and the `nvfp4` KV cache, which fit the smallest supported card, and
-`fit-max-tokens`, with which a request that asks for more room to answer than the context has left gets what is left
-and is not refused: a card with more memory takes a larger context ([Basalt's configuration reference](https://github.com/jesdga95/basalt/blob/main/docs/configuration/index.md)).
+[`fit-max-tokens`](CLIENTS.md#fit-max-tokens). A card with more memory takes a larger context
+([Basalt's configuration reference](https://github.com/jesdga95/basalt/blob/main/docs/configuration/index.md)).
+The address, the port, the API key and the allowed host names are not read from that file: the service's command
+line sets them, from the installer's options, so change them by running the installer again.
+
+Video input is off: the image has no FFmpeg, which Basalt needs for video alone, and the server refuses a video
+with that reason ([why](SECURITY.md#the-image)).
+
+## Remove
+
+The installer wrote two systemd units, pulled an image and made a few folders, all the user's own. To take the
+service away again, as that user:
+
+```sh
+systemctl --user stop basalt basalt-internal-network
+rm ~/.config/containers/systemd/basalt.container ~/.config/containers/systemd/basalt-internal.network
+systemctl --user daemon-reload
+podman network rm basalt-internal
+podman images ghcr.io/devitops-com/basalt       # then: podman rmi <IMAGE ID>
+```
+
+What is left is data, to keep or to delete: the model folder (`~/.local/share/basalt`, 34 GB with the default
+pack), Basalt's cache (`~/.cache/basalt`), the API key (`~/.config/basalt/api-key`), the installer's saved options
+(`~/.config/basalt-podman`) and the release's `install.sh` (`~/.local/share/basalt-podman`). Linger stays on for
+the user; `loginctl disable-linger` turns it off, where no other service of the user needs it.
 
 ## Everything else
 
 - [HOSTS.md](HOSTS.md): preparing the machine. The supported distributions, podman on each, the GPU for
   containers, SELinux, the firewall.
 - [CLIENTS.md](CLIENTS.md): how to point a coding agent at the service.
-- [BUILD.md](BUILD.md), the developer documentation: what the installed service consists of (the network, the user,
-  the health checks), `install.sh` and its options, building the image yourself, the two kinds of release and where
-  their images, SBOMs and security status are, the CI, and how the installers are tested on each distribution.
+- [SECURITY.md](SECURITY.md): how to report a vulnerability, what the container and the image are protected
+  against, how a release is verified, the scans, the security status of the images, and how updates arrive.
+- [BUILD.md](BUILD.md), the developer documentation: what the installed service consists of, what each workflow
+  needs on the machine, `install.sh`, building the image yourself, Basalt's own tests in the image, the tests of
+  the installers on each distribution, `make`, and the two kinds of release with their CI.
+- [LICENSE](LICENSE): the MIT licence, for this packaging. Basalt has its own.

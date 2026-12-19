@@ -1,0 +1,15 @@
+# The image Basalt's engine tests are compiled in (test/engine.sh): the CUDA devel image of the CUDA the image under
+# test has its programs from, and what Basalt's build needs besides the compilers, as image/Containerfile's builder
+# stage installs it (cmake, ninja, python3). git as well: Basalt's build stamps the commit with it, and the tree is a
+# clone that keeps its history for the tests that ask git about the commit's files.
+ARG CUDA_IMAGE
+FROM ${CUDA_IMAGE}
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends cmake git ninja-build python3 \
+ && rm -rf /var/lib/apt/lists/*
+
+# Not root: test/engine.sh starts the compile as the user who runs it, and nothing after this line needs more.
+USER 65534:65534
+# Not the CUDA image's entry point, which prints its licence banner before every command.
+ENTRYPOINT []

@@ -1,0 +1,100 @@
+# The image Basalt's engine tests (ctest) run in: the image under test and, on top of it, the tools those tests start.
+# test/engine.sh builds it and runs the tests in it; a release never holds any of it.
+#
+#   IMAGE        the image under test (a name with a tag, or a digest)
+#   CUDA_IMAGE   the CUDA devel image the test programs were compiled in: cuobjdump comes from it
+#
+# What is tested is what the image holds: its engine and tools (/opt/basalt/bin), its CUDA libraries, its C and C++
+# libraries, its Python. So nothing here is of Basalt, and no file of the image is replaced: a tool is added where the
+# image has no file of that name, and with it only the libraries it needs that the image lacks. The tools are
+# Debian's, of the release the image's distroless base is of, so they run on the image's own C library.
+
+ARG IMAGE
+ARG CUDA_IMAGE
+ARG DEBIAN_IMAGE=docker.io/library/debian:trixie-slim
+
+FROM ${CUDA_IMAGE} AS cuda
+
+FROM ${IMAGE} AS image
+
+# ---------------------------------------------------------------- tools stage
+FROM ${DEBIAN_IMAGE} AS tools
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends binutils ca-certificates curl git \
+ && rm -rf /var/lib/apt/lists/*
+
+# ctest, and cmake for the tests that are cmake scripts: Kitware's own build, verified against the checksums
+# published beside it. The two programs need the C library and nothing else, and cmake its modules beside it.
+# The version is the one that wrote the build tree (the compile image's cmake): test/engine.sh passes it.
+ARG CMAKE_VERSION=3.28.3
+ARG CMAKE_TARGET=linux-x86_64
+RUN set -eux; \
+    cmake="cmake-${CMAKE_VERSION}-${CMAKE_TARGET}"; \
+    base="https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}"; \
+    curl -fsSL --retry 3 -o "/tmp/$cmake.tar.gz" "$base/$cmake.tar.gz"; \
+    curl -fsSL --retry 3 -o /tmp/cmake-SHA-256.txt "$base/cmake-${CMAKE_VERSION}-SHA-256.txt"; \
+    echo "$(sed -n "s/  $cmake\.tar\.gz\$//p" /tmp/cmake-SHA-256.txt)  /tmp/$cmake.tar.gz" | sha256sum -c -; \
+    modules="share/cmake-${CMAKE_VERSION%.*}"; \
+    tar -xzf "/tmp/$cmake.tar.gz" -C /tmp "$cmake/bin/cmake" "$cmake/bin/ctest" "$cmake/$modules"; \
+    install -D -m 0755 -t /staged/usr/bin "/tmp/$cmake/bin/cmake" "/tmp/$cmake/bin/ctest"; \
+    mkdir -p /staged/usr/share; \
+    mv "/tmp/$cmake/$modules" /staged/usr/share/; \
+    rm -rf "/tmp/$cmake" "/tmp/$cmake.tar.gz" /tmp/cmake-SHA-256.txt
+
+# /out is what the last stage copies: only paths the image does not have (put refuses the others), under /usr (the
+# image's /bin, /lib and /lib64 are links into it). Debian's programs: a shell and the usual text and file tools for
+# the tests that are scripts, git for the tests that ask which files the commit has, readelf for the test of the
+# programs' RUNPATH, c++filt for the names in one test's report; each with the libraries it links that the image
+# lacks. cuobjdump, for the test of the kernels' launch order, from the CUDA image, where cmake found it, and
+# nvdisasm beside it, which cuobjdump starts to read a kernel's code (without it cuobjdump prints nothing and the
+# test fails). python3 is the image's own (its venv), under the name the tests call.
+RUN --mount=type=bind,from=image,target=/image \
+    --mount=type=bind,from=cuda,target=/cuda \
+    set -eu; \
+    put() { \
+        local from=$1 to=$2 mode=$3; \
+        case "$to" in /bin/*|/sbin/*|/lib/*|/lib64/*) to="/usr$to" ;; esac; \
+        if [ -e "/image$to" ] || [ -L "/image$to" ] || [ -e "/out$to" ]; then return 0; fi; \
+        install -D -m "$mode" "$from" "/out$to"; \
+    }; \
+    programs="$(dpkg -L coreutils | grep -E '^/usr/bin/[^/]+$') \
+        /usr/bin/bash /usr/bin/sh /usr/bin/grep /usr/bin/sed /usr/bin/awk /usr/bin/find /usr/bin/xargs \
+        /usr/bin/diff /usr/bin/cmp /usr/bin/git /usr/bin/readelf /usr/bin/c++filt"; \
+    for program in $programs; do \
+        real=$(readlink -f "$program"); \
+        put "$real" "$program" 0755; \
+        for library in $(ldd "$real" | awk '$3 ~ /^\// { print $3 }'); do \
+            put "$(readlink -f "$library")" "$library" 0644; \
+        done; \
+    done; \
+    find /staged \( -type f -o -type l \) | while read -r staged; do \
+        path=${staged#/staged}; \
+        if [ -e "/image$path" ] || [ -L "/image$path" ]; then echo "the image has $path already" >&2; exit 1; fi; \
+        mkdir -p "/out$(dirname "$path")"; \
+        cp -a "$staged" "/out$path"; \
+    done; \
+    for program in cuobjdump nvdisasm; do \
+        put "$(echo /cuda/usr/local/cuda-*/bin/$program)" "/usr/local/cuda/bin/$program" 0755; \
+        test -x "/out/usr/local/cuda/bin/$program"; \
+    done; \
+    printf '%s\n' '#!/bin/sh' 'exec /opt/basalt/.venv/bin/python "$@"' > /tmp/python3; \
+    put /tmp/python3 /usr/bin/python3 0755; \
+    test -x /out/usr/bin/python3; \
+    echo "added to the image: $(find /out -type f | wc -l) files, $(du -sh /out | cut -f1)"; \
+    find /out -path '*/lib/*' -name '*.so*' | sed 's|^/out||' | sort
+
+# ---------------------------------------------------------------- the test image
+FROM image
+
+COPY --from=tools /out/ /
+
+# Each tool started once, by the name the tests use: one that cannot run on the image's libraries fails this build
+# instead of failing its tests.
+RUN ["/usr/bin/bash", "-euc", "ctest --version; cmake --version > /dev/null; git --version; readelf --version > /dev/null; c++filt --version > /dev/null; /usr/bin/python3 --version; /usr/local/cuda/bin/cuobjdump --help > /dev/null; /usr/local/cuda/bin/nvdisasm --version; grep --version > /dev/null; sed --version > /dev/null; awk 'BEGIN { exit 0 }'; find --version > /dev/null; diff --version > /dev/null; /usr/bin/env true"]
+
+# The image's own user, said again here: not root. test/engine.sh starts the tests as the user who runs it.
+USER 65534:65534
+ENTRYPOINT ["/usr/bin/ctest"]

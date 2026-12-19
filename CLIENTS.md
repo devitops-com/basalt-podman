@@ -51,7 +51,7 @@ file is missing the variable is empty, and the server answers 401.
 
 An agent on another machine needs the key there: copy the file to the same path on that machine and make it private
 (`chmod 600`). The API is plain HTTP, so the key and every prompt cross the network unencrypted
-([README.md](README.md#use)).
+([SECURITY.md](SECURITY.md#the-api)).
 
 ### The context
 
@@ -90,6 +90,11 @@ restart the service:
 ```sh
 systemctl --user restart basalt
 ```
+
+### The reasoning effort
+
+Keep it fixed within a long conversation. Qwen4 states the effort in the first system turn, so a change makes the
+server read the whole context again.
 
 ### On the installer's context of 65,536 tokens
 
@@ -433,7 +438,8 @@ journalctl --user -u basalt -f
   server's context. Either the agent's context figure is larger than the server's `max_context` (correct it), or one
   step brought in more than the context holds, several large files read at once for example, which no compaction
   mends: ask for them one at a time, or raise `max-context`.
-- **Connection refused from another machine**: an install with `--publish 127.0.0.1:8080` serves the machine itself
-  only.
+- **No connection from another machine**: an install with `--publish 127.0.0.1:8080` serves the machine itself
+  only, and a firewall on the server keeps the port closed until root opens it
+  ([HOSTS.md](HOSTS.md#the-firewall)).
 - **Requests are refused on a server without a key**: Basalt then accepts only the host names it knows. Use the IP
   address, or install with `--allowed-host NAME`.

@@ -1,12 +1,10 @@
-# Preparing the host
+# basalt-podman: preparing the host
 
-What a machine needs before [`get.sh`](README.md#install) can install the service, and how to get there. Three things
-are root's to set up, once: podman, the GPU for podman's containers, and on a distribution with SELinux its leave for
-containers to use devices. Everything after that is the installing user's, and `get.sh` does it: the systemd user
-units, linger (so that the service starts at boot), the SELinux labels of what the units mount, the API key.
-
-`get.sh` checks podman, systemd and SELinux before it downloads anything, and the GPU (with Basalt's own doctor,
-which is in the image) before it downloads a model, and says which step is missing.
+What root sets up on a machine, once, before [`get.sh`](README.md#install) can install the service: podman, the
+GPU for podman's containers, and on a distribution with SELinux its leave for containers to use devices. This
+document has the steps for each supported distribution, and the firewall. Everything after that is the installing
+user's, without `sudo`, and `get.sh` does it; it checks these three things first and names the one that is
+missing ([README.md](README.md#requirements)).
 
 ## Supported distributions
 
@@ -29,9 +27,9 @@ have run on it ([BUILD.md](BUILD.md#tests-on-the-supported-distributions) has wh
 ## podman
 
 podman comes from the distribution's own packages. The service runs rootless, as the user who installs it, so that
-user needs nothing but an account: no `sudo`, no group. polkit is in each recipe because it is what lets a user turn
-linger on for their own account, which `get.sh` does so that the service starts at boot; a minimal installation (a
-cloud image, for one) can be without it.
+user needs nothing but an account: no `sudo`, no group. Each recipe also installs what a minimal installation (a
+cloud image, for one) can be without: polkit, which lets a user turn linger on for their own account, as `get.sh`
+does so that the service starts at boot; and `curl` and `tar`, which `get.sh` itself runs.
 
 ### Debian, Ubuntu
 
@@ -104,6 +102,12 @@ for every distribution here:
 - the toolkit: [Installing the NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html),
   and for the specification [Support for Container Device Interface](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/cdi-support.html).
 
+**Which versions.** 580.95.05 is the oldest driver Basalt runs on. Install the newest driver of your branch all the
+same: the container is handed the GPU's device nodes, and NVIDIA's security bulletins of September and December
+2026 fix flaws in the kernel driver that a program with that access could use against the host. The first drivers
+with both sets of fixes are 580.196.11, 595.112.13 and 620.73.04. For the Container Toolkit it is 1.19.1 (June
+2026). [NVIDIA's security bulletins](https://www.nvidia.com/en-us/security/) list what has come since.
+
 What follows is what was done on the Debian 13 machine this repository is developed on, as a pointer, not as a
 recipe: it is not tested per distribution.
 
@@ -115,7 +119,7 @@ recipe: it is not tested per distribution.
    sudo apt-get install -y build-essential dkms linux-headers-amd64
    printf 'blacklist nouveau\noptions nouveau modeset=0\n' | sudo tee /etc/modprobe.d/blacklist-nouveau.conf
    sudo update-initramfs -u            # and reboot, if nouveau was loaded
-   sudo sh NVIDIA-Linux-x86_64-595.71.05.run --kernel-module-type=open
+   sudo sh NVIDIA-Linux-x86_64-<version>.run --kernel-module-type=open
    nvidia-smi                          # the card, and the driver's version
    ```
 
@@ -157,17 +161,13 @@ they are handed. Once, before the installation:
 sudo setsebool -P container_use_devices on
 ```
 
-`get.sh` stops with this command where SELinux enforces and the switch is off. What the switch does is for the
-whole machine and every container on it: a container may then use the device nodes it has been handed, not only
-this one's GPU. It leaves a container confined in every other respect, and this service keeps what else it has:
-no route out, no capabilities, the model folder read-only. The alternative that needs no switch, running the
-container outside SELinux altogether (`label=disable`), gives up more, and is not what the units do.
+`get.sh` stops with this command where SELinux enforces and the switch is off. The switch is for the whole machine
+and every container on it: [SECURITY.md](SECURITY.md#selinux) says what it allows and what stays confined.
 
 **Files.** A container reads only files that are labelled for containers. `get.sh` has podman label what the
 service mounts (the model folder, Basalt's cache, the API key file) by itself, with the mounts' `z` option, and
-that needs no root: they are the user's own. The label is the one all containers share, so give the service
-folders of its own, as the defaults are: whatever is in them becomes readable to the user's other containers that
-mount them, and loses the label it had. A folder that is the user's home, or holds it, is refused for that reason.
+that needs no root: they are the user's own. Give the service folders of its own, as the defaults are
+([why](SECURITY.md#selinux)); a folder that is the user's home, or holds it, is refused.
 Only a folder that is not the user's to label, such as a shared or read-only model store, has to carry the label
 before the installation, from root:
 
