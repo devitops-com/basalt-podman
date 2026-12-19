@@ -13,8 +13,6 @@ BASALT_SRC ?= $(HOME)/git/basalt
 BASALT_MODELS ?= qwen4exp
 # The image that the test and install targets act on, by its whole name.
 IMAGE ?= localhost/basalt:latest
-# Engine tests: an image tested before (Basalt's release), whose failures then count as Basalt's own.
-BASELINE ?=
 # Engine tests, GPU half: yes stops the basalt service for it and starts it again; no refuses while it runs.
 STOP_SERVICE ?= yes
 # Engine tests: a folder of model packs for the few tests that name one; without it they are skipped.
@@ -54,7 +52,7 @@ MAKEFLAGS += --no-builtin-rules --warn-undefined-variables
 
 # What the scripts read from the environment under the same name. IMAGE is not handed on: here it is a whole image
 # name, and build.sh's own IMAGE is a repository without a tag.
-export BASALT_SRC BASALT_MODELS BASELINE STOP_SERVICE MODEL_DIR
+export BASALT_SRC BASALT_MODELS STOP_SERVICE MODEL_DIR
 unexport IMAGE
 
 # What the code-scan workflow lints, with the scanner images it pins.
@@ -105,21 +103,21 @@ logs: ## the server's console, followed until Ctrl-C
 
 .PHONY: test test-server test-engine test-engine-cpu test-engine-gpu
 test: test-server test-engine ## all of Basalt's tests: the server's, then the engine's, both halves
-#: [IMAGE] [BASELINE=<image>] [STOP_SERVICE] [MODEL_DIR=<folder>]
+#: [IMAGE] [STOP_SERVICE] [MODEL_DIR=<folder>]
 #: [BASALT_SRC]
 test-server: ## Basalt's server tests (pytest), about half a minute (test/image.sh)
 #: [IMAGE] [PYTEST_ARGS="<pytest arguments>"] [BASALT_SRC]
 	test/image.sh "$(IMAGE)" $(PYTEST_ARGS)
 test-engine: ## Basalt's engine tests (ctest), both halves in one run (test/engine.sh)
-#: [IMAGE] [BASELINE=<image>] [STOP_SERVICE] [MODEL_DIR=<folder>]
+#: [IMAGE] [STOP_SERVICE] [MODEL_DIR=<folder>]
 #: [CTEST_ARGS="<ctest arguments>"] [BASALT_SRC]
 	test/engine.sh "$(IMAGE)" all $(CTEST_ARGS)
 test-engine-cpu: ## the half that needs no card: under a minute, once its tests are compiled
-#: [IMAGE] [BASELINE=<image>] [MODEL_DIR=<folder>]
+#: [IMAGE] [MODEL_DIR=<folder>]
 #: [CTEST_ARGS="<ctest arguments>"] [BASALT_SRC]
 	test/engine.sh "$(IMAGE)" cpu $(CTEST_ARGS)
 test-engine-gpu: ## the half on the card, 12 to 16 minutes: the basalt service stops for it
-#: [IMAGE] [BASELINE=<image>] [STOP_SERVICE] [MODEL_DIR=<folder>]
+#: [IMAGE] [STOP_SERVICE] [MODEL_DIR=<folder>]
 #: [CTEST_ARGS="<ctest arguments>"] [BASALT_SRC]
 	test/engine.sh "$(IMAGE)" gpu $(CTEST_ARGS)
 

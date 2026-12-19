@@ -12,9 +12,9 @@
 #   ./release.sh local vX.Y.Z [--yes]
 #       rel-vX.Y.Z_basalt-<commit>, compiled here by build.sh from the Basalt checkout's HEAD ($BASALT_SRC, default
 #       ~/git/basalt: a clone of a Basalt fork; clean, and pushed to the main of its origin on GitHub), tested (Basalt's
-#       server tests, which have to pass, and its engine tests, both halves, in the image and on this machine's
-#       card: their result goes into the release notes with the names of the tests that failed, and does not
-#       stop the release;
+#       server tests and its engine tests, both halves, in the image and on this machine's card: a failed test
+#       stops the release, but for an engine test whose failure has been analysed and found not to matter to a
+#       user of the image (its record is in test/noncritical, and the release notes name it);
 #       the basalt service here stops for the GPU half), with Debian's newest fixes and each Python package Basalt
 #       lists at its newest release as of now (a fresh refresh, whatever the day's cache holds; from Basalt 0.8.0 on
 #       with its uv.lock resolved again for them, which the image carries in place of Basalt's); pushed to
@@ -293,7 +293,8 @@ echo "           compiled here (CUDA 13.1.2, Python 3.14.11)"
 [[ $tag =~ -[0-9]+$ ]] && echo "  rebuild  ${tag##*-} of these two commits: Debian's and the Python packages' newest releases as of now"
 echo "  then     run Basalt's tests in the image: its server tests (as Basalt's CI: pytest -n auto) and its engine tests"
 echo "           (ctest, the CPU- and the GPU-labelled half, on this machine's card: the basalt service stops for the"
-echo "           second). A server test that fails stops the release; the engine tests' result goes into the notes."
+echo "           second). A failed test stops the release, but for an engine test analysed as not critical"
+echo "           (test/noncritical), which the release notes name."
 echo "           Then scan it and write its SBOM, push $image_remote:$tag (not attested, :latest untouched), push the"
 echo "           git tag(s), create the GitHub pre-release $tag, switch the units here"
 confirm "go ahead?"
@@ -323,15 +324,18 @@ tests=$(grep -E '^[0-9]+ passed' "$scan_dir/tests.txt" | tail -1)
 echo "tested: $tests"
 
 # Basalt's engine tests (ctest), the CPU- and the GPU-labelled half, in this image and on this machine's card
-# (test/engine.sh; Basalt's own CI has no card and never runs the second half). They have to run to the end; what
-# they found is for the reader of the release notes to judge, test by test, and does not stop the release.
+# (test/engine.sh; Basalt's own CI has no card and never runs the second half). A test that fails stops the release,
+# unless its failure has been analysed and found not to matter to a user of the image: test/noncritical holds a
+# record for each such test, and test/engine.sh lets a failure through only where it is the one the record
+# describes. A failure that does matter is fixed, not recorded.
 echo "testing: Basalt's engine tests in the image (ctest, both halves)"
-BASALT_SRC="$src" STOP_SERVICE=yes test/engine.sh "$tag" all > "$scan_dir/engine-tests.txt" 2>&1 || true
-[ "$(grep -c -E '^test/engine.sh: (CPU|GPU)-labelled tests: [0-9]+ finished' "$scan_dir/engine-tests.txt")" -eq 2 ] \
-    || { tail -20 "$scan_dir/engine-tests.txt" >&2; die "Basalt's engine tests did not run to the end: nothing published"; }
+BASALT_SRC="$src" STOP_SERVICE=yes test/engine.sh "$tag" all > "$scan_dir/engine-tests.txt" 2>&1 \
+    || { grep '^test/engine.sh: ' "$scan_dir/engine-tests.txt" | tail -20 >&2
+         die "an engine test of Basalt fails in the image and is not analysed (test/noncritical): nothing published"; }
 engine_tests=$(sed -n -E 's#^test/engine.sh: ((CPU|GPU)-labelled tests: [0-9]+ finished.*)$#\1#p' "$scan_dir/engine-tests.txt" | paste -sd ';' | sed 's/;/; /g')
-engine_failed=$(sed -n -E 's#^test/engine.sh:   (Failed|Timeout|Not Run): (.*)$#\2#p' "$scan_dir/engine-tests.txt" | paste -sd ' ')
-echo "tested: $engine_tests${engine_failed:+ (failed: $engine_failed)}"
+engine_noncritical=$(sed -n -E 's#^test/engine.sh: failed, analysed and not critical \([^)]*\): (.*[^ ]) *$#\1#p' "$scan_dir/engine-tests.txt")
+[ -n "$engine_tests" ] || die "cannot read the engine tests' result: nothing published"
+echo "tested: $engine_tests${engine_noncritical:+ (failed, analysed and not critical: $engine_noncritical)}"
 
 # Scan it and write its SBOM before anything is published, with the release workflow's pinned tool images.
 tool_image() { sed -n "s/^  $1: //p" .github/workflows/release.yml; }
@@ -405,7 +409,7 @@ push_tags "${tags[@]}" || { git tag -d "${tags[@]}" > /dev/null; exit 1; }
     echo "| Image | \`$image_remote:$tag\` = \`$image_remote@$digest\` (also in \`image.txt\`) |"
     echo "| SBOM | \`sbom.spdx.json\` (Syft, attached) |"
     echo "| Tests | Basalt's server tests in this image: $tests |"
-    echo "| Engine tests | in this image, on the build host's card: $engine_tests${engine_failed:+. Failed: $engine_failed} |"
+    echo "| Engine tests | in this image, on the build host's card: $engine_tests${engine_noncritical:+. Failed, and analysed as not critical for a user of this image ([the analyses](https://github.com/$gh_repo/tree/$version/test/noncritical)): $engine_noncritical} |"
     echo
     echo "### Security at release time"
     echo

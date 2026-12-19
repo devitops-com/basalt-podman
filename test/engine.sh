@@ -21,8 +21,8 @@
 #     on top the tools the tests start (ctest, a shell, git, readelf, cuobjdump). The image's CUDA libraries, C and
 #     C++ libraries and Python are the ones in use.
 #
-# The same failure in the gh- image and in a rel- image is Basalt's; one in the rel- image alone is this packaging's
-# (the newer CUDA, the newer Python packages, the build here).
+# A failed test is judged by what it tests. That another image fails it too does not make it harmless: each
+# failure is analysed, and where it does not matter to a user of the image it gets a record (NONCRITICAL below).
 #
 #   BASALT_SRC     a Basalt checkout that has the image's commit (default ~/git/basalt); it is read, never changed
 #   BASALT_MODELS  for an image built here from source: the models it was built with (default qwen4exp, as build.sh)
@@ -31,11 +31,11 @@
 #                  (Basalt's own file names) run with it and are skipped without
 #   STOP_SERVICE   yes: stop the basalt service of this user for the GPU-labelled tests, which need the whole card,
 #                  and start it again after them; otherwise a running service is a reason to refuse
-#   BASELINE       another image whose results are here already (this script, run on it before): a test that fails
-#                  in both does not fail this run. That is how a rel- image is judged against the gh- image of
-#                  Basalt's newest release; `./release.sh local` does it before it publishes anything
+#   NONCRITICAL    the folder of the failures that have been analysed and found not to matter to a user of the
+#                  image (default test/noncritical; empty: none): a test that fails as its record there says
+#                  does not fail the run. Any other failed test does, and has to be analysed first
 #   REUSE          yes: where the results of a half for this very image are here already, show them and do not run
-#                  the half again (the baseline's, which does not change, need one run)
+#                  the half again
 #   WORK           where the trees, logs and results are kept (default ~/.cache/basalt-podman/engine-test), a folder
 #                  per image version: src/ (the tree, compiled once and kept: a later run with the same commit, CUDA
 #                  image and flags uses it), logs/ (configure, build, ctest's output) and results-cpu.tsv and
@@ -43,12 +43,13 @@
 #                  Timeout, ...); with ctest arguments of your own, results-<half>.partial.tsv and its own log
 #   JOBS           parallel compile jobs (default: the CPU's threads)
 #
-# Exit status: 0 when no test failed (with BASELINE: none that the baseline passes), 1 otherwise. Skipped tests are
+# Exit status: 0 when no test failed but those analysed and found not critical, 1 otherwise. Skipped tests are
 # listed, and do not fail the run.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(dirname "$here")
+noncritical=${NONCRITICAL-$here/noncritical}
 die() { echo "test/engine.sh: $*" >&2; exit 1; }
 say() { echo "test/engine.sh: $*"; }
 [ $# -gt 0 ] || { sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0"; exit 2; }
@@ -251,26 +252,54 @@ test/engine.sh: it after the tests, or STOP_SERVICE=yes to have this script do b
     fi
 fi
 
-# ---- the verdict: a test that did not pass and was not skipped fails the run, unless the baseline has the same
+# ---- the verdict. A test that did not pass and was not skipped fails the run, unless it has been analysed and found
+# not to matter to a user of the image. Its record is then NONCRITICAL/<test>.md, the record is for this kind of image,
+# and the failure is the one the record describes: the lines of the test's output that name a failure are the
+# record's "Failure lines", one for one. Any other failure of that test is a new one.
 not_passed() { awk -F'\t' '$2 != "Passed" && $2 != "Skipped" { print $1 }' "$@" | sort -u; }
-ours=()
-for half in "${halves[@]}"; do ours+=("$work/results-$half$partial.tsv"); done
-bad=$(not_passed "${ours[@]}")
-if [ -n "${BASELINE:-}" ] && [ -n "$bad" ]; then
-    baseline_version=$(podman image inspect "$BASELINE" --format '{{index .Config.Labels "org.opencontainers.image.version"}}') \
-        || die "no image $BASELINE here (BASELINE)"
-    theirs=()
-    for half in "${halves[@]}"; do
-        [ -s "${work%/*}/$baseline_version/results-$half.tsv" ] \
-            || die "no results of the $half half for $BASELINE: test/engine.sh $BASELINE $half first"
-        theirs+=("${work%/*}/$baseline_version/results-$half.tsv")
+failure_lines() {   # TEST LOG...: the lines of that test's output that name a failure
+    awk -v name="$1" '
+        FNR == 1 { inside = 0 }
+        / Test +#[0-9]+: / { inside = ($0 ~ (" Test +#[0-9]+: " name " ")); next }
+        /^ *Start +[0-9]+: / || /% tests passed/ { inside = 0 }
+        inside' "${@:2}" | grep -E 'FAIL|unexpected|CUDA error' | sed 's/[[:space:]]*$//' || true
+}
+recorded_lines() {  # RECORD: the lines of its "Failure lines" block
+    awk '/^## Failure lines/ { want = 1; next }
+         want && /^```/ { if (inside) exit; inside = 1; next }
+         inside' "$1" | sed 's/[[:space:]]*$//'
+}
+for_this_image() {  # RECORD: its "- Images:" line names all, or the beginning of this image's version (rel-, gh-)
+    local kinds kind
+    read -r -a kinds <<< "$(sed -n 's/^- Images: *//p' "$1")"
+    for kind in "${kinds[@]}"; do
+        [ "$kind" = all ] || [[ $version == "$kind"* ]] || continue
+        return 0
     done
-    both=$(comm -12 <(echo "$bad") <(not_passed "${theirs[@]}"))
-    bad=$(comm -23 <(echo "$bad") <(not_passed "${theirs[@]}"))
-    [ -z "$both" ] || say "not passed here and in $baseline_version alike (Basalt's): $(tr '\n' ' ' <<< "$both")"
-    [ -z "$bad" ] || say "not passed here, passed or absent in $baseline_version: $(tr '\n' ' ' <<< "$bad")"
-elif [ -n "$bad" ]; then
-    say "not passed: $(tr '\n' ' ' <<< "$bad")"
-fi
-[ -z "$bad" ] || failed=1
+    return 1
+}
+ours=() our_logs=()
+for half in "${halves[@]}"; do
+    ours+=("$work/results-$half$partial.tsv")
+    our_logs+=("$logs/ctest-$half$partial.log")
+done
+bad=$(not_passed "${ours[@]}")
+analysed='' open=''
+for t in $bad; do
+    record=$noncritical/$t.md
+    if [ -z "$noncritical" ] || [ ! -f "$record" ]; then
+        open+="$t "
+    elif ! for_this_image "$record"; then
+        open+="$t "
+        say "  $t: $record is not for an image of this kind"
+    elif [ "$(failure_lines "$t" "${our_logs[@]}")" != "$(recorded_lines "$record")" ]; then
+        open+="$t "
+        say "  $t: its failure is not the one that $record describes"
+    else
+        analysed+="$t "
+    fi
+done
+[ -z "$analysed" ] || say "failed, analysed and not critical ($noncritical): $analysed"
+[ -z "$open" ] || say "failed and not analysed: $open"
+[ -z "$open" ] || failed=1
 [ "$failed" -eq 0 ]      # the exit status

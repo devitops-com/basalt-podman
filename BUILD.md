@@ -21,7 +21,7 @@ distribution, `make`, and the releases with their CI. The other documents:
 | `build.sh`, `image/` | builds the image ([Build](#build)): the `Containerfile`, the health check the image carries (`basalt-health.py`) and the check the build runs in it (`image-check.py`) |
 | `release.sh` | makes a release, or installs one ([release.sh](#releasesh)) |
 | `Makefile` | every workflow as a target ([make](#make)) |
-| `test/image.sh`, `test/engine.sh`, `test/engine/` | Basalt's own tests, run in an image ([Basalt's tests, in the image](#basalts-tests-in-the-image)) |
+| `test/image.sh`, `test/engine.sh`, `test/engine/`, `test/noncritical/` | Basalt's own tests, run in an image, and the analyses of the failures found not critical ([Basalt's tests, in the image](#basalts-tests-in-the-image)) |
 | `test/run.sh`, `test/gpu.sh` and the rest of `test/` | the installers' tests in guests ([Tests on the supported distributions](#tests-on-the-supported-distributions)) |
 | `test/results/` | what the tests and benchmarks gave for the images of a packaging version |
 | `.github/`, `.hadolint.yaml`, `.trivyignore` | the two workflows, their helper scripts, Dependabot's configuration and the scanners' recorded exceptions ([CI and releases](#ci-and-releases)) |
@@ -214,7 +214,6 @@ line (`make test IMAGE=ghcr.io/devitops-com/basalt:gh-v0.5.1_basalt-v0.9.0`):
 | `BASALT_SRC` | `~/git/basalt` | the Basalt checkout: the build, the tests, `release-local` |
 | `BASALT_MODELS` | `qwen4exp` | the build, and the engine tests of an image built here |
 | `IMAGE` | `localhost/basalt:latest` | the image the test targets and `install` act on, by its whole name |
-| `BASELINE` | none | the engine tests: an image tested before, whose failures count as Basalt's |
 | `STOP_SERVICE` | `yes` | the GPU-labelled engine tests: stop the `basalt` service for them and start it again |
 | `MODEL_DIR` | none | the engine tests: a folder of model packs for the few tests that name one |
 | `PYTEST_ARGS`, `CTEST_ARGS` | none | arguments for pytest (in place of its default ones) and for ctest (added) |
@@ -434,7 +433,6 @@ model pack, the `openai` package or Windows. The script's exit status is pytest'
 test/engine.sh <tag>                                                     # both halves, in localhost/basalt:<tag>
 test/engine.sh ghcr.io/devitops-com/basalt:gh-v0.5.1_basalt-v0.9.0 cpu   # the half that needs no card
 test/engine.sh <tag> gpu -R kv_q4_parity                                 # one test: more arguments go to ctest
-BASELINE=ghcr.io/devitops-com/basalt:gh-v0.5.1_basalt-v0.9.0 test/engine.sh <tag>
 ```
 
 At Basalt 0.9.0 with every model built these are 437 tests, 202 labelled `cpu` and 235 labelled `gpu`. Basalt's CI
@@ -467,7 +465,7 @@ only on a CPU that has it. Skipped tests are listed and do not fail the run.
 | `CUDA_IMAGE` | read from the image's kind, as above | another CUDA devel image to compile in |
 | `MODEL_DIR` | | a folder of model packs, mounted as the tree's `models/` |
 | `STOP_SERVICE` | `no` | `yes` stops the `basalt` service for the GPU-labelled half and starts it again; otherwise a running service is a reason to refuse |
-| `BASELINE` | | another image, tested before: a test that fails in both does not fail this run |
+| `NONCRITICAL` | `test/noncritical` | the folder of the analysed failures, below; empty: every failed test fails the run |
 | `REUSE` | `no` | `yes` shows the results kept for this very image and does not run the half again |
 | `WORK` | `~/.cache/basalt-podman/engine-test` (under `XDG_CACHE_HOME` where that is set) | where the trees, the logs and the results are kept, a folder for each image version |
 | `JOBS` | the CPU's threads | parallel compile jobs |
@@ -475,10 +473,18 @@ only on a CPU that has it. Skipped tests are listed and do not fail the run.
 The results are kept in that folder as `results-cpu.tsv` and `results-gpu.tsv`, a line for each test with its name
 and what became of it; a run with ctest arguments of its own writes `results-<half>.partial.tsv` instead.
 
-**Comparing two images.** With `BASELINE`, a test that fails in both images does not fail the run, and one that
-fails in the image under test alone does. That helps to tell a fault of Basalt from one of the build, as long as
-both images hold the same test: a check that Basalt added since the baseline's commit fails in the newer image
-alone, whoever is at fault. So it is an aid for reading the results, and no release depends on it.
+**When a test fails.** A failed test is judged by what it tests, not by whether another image fails it too. The
+failure is analysed: what the test checks, what exactly fails, and whether that reaches a user of the image.
+
+- **It matters:** it is fixed, and until then it fails the run and stops a release.
+- **It does not matter:** it gets a record, `test/noncritical/<test>.md`, with the analysis, the kind of image
+  it holds for (`- Images: rel-`, `gh-` or `all`) and, under "Failure lines", the lines of the test's output that
+  name what failed. The run then lets that test's failure through, as long as it is the same failure: the
+  lines of the output that hold `FAIL`, `unexpected` or `CUDA error` have to be the record's, one for one.
+  Another check of that test failing is a new failure, and fails the run.
+
+The script says which failed tests are of which kind, and ends with 0 only where none is left unanalysed. A
+record states what would change its verdict; it is read again when Basalt, the card or the driver changes.
 
 ### Results
 
@@ -685,11 +691,10 @@ rules those out). Pull the fork's main from Basalt's first to release Basalt's n
 Debian's fixes and the newest Python packages as of that moment, whatever the day's cache holds; the compile stays
 cached. Then, in the built image, it runs [Basalt's server tests](#the-servers-tests) and
 [its engine tests](#the-engines-tests), both halves, on this machine's card: the `basalt` service stops for the
-GPU-labelled half, about a quarter of an hour. Nothing is published unless the server's tests pass. The engine
-tests have to run to the end, and their result goes into the release notes with the names of the tests that
-failed: what a failed engine test means is judged test by test, and it does not stop the release. Released
-again with the same two commits, to take fixes that came out since, it gets the next rebuild number:
-`rel-vX.Y.Z_basalt-<commit>-2`, `-3`, and so on.
+GPU-labelled half, about a quarter of an hour. Nothing is published unless the server's tests pass and every
+engine test that fails has been [analysed and found not critical](#the-engines-tests); the release notes name
+those tests and link to their analyses. Released again with the same two commits, to take fixes that came out
+since, it gets the next rebuild number: `rel-vX.Y.Z_basalt-<commit>-2`, `-3`, and so on.
 
 **`install`** verifies both attestations of the release's digest with `gh attestation verify`, pulls that digest
 and runs the release's own `install.sh --image ghcr.io/<owner>/basalt@<digest> --now` with that release's unit
