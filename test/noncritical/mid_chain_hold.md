@@ -6,7 +6,8 @@
 
 ## What the test checks
 
-A safety net of the kernel that runs the middle of Qwen4's decode chain (`mid_chain`). All of that kernel's blocks
+A safety net of the kernel that runs the middle of the decode chain (`mid_chain`) of the architecture `qwen4exp`,
+which Qwen4-35B-A3B and Qwen3.8-Flash-Next share; no other model's code launches it. All of that kernel's blocks
 have to be on the card at once, since they wait for each other. Were another kernel to hold a processor of the
 card (an SM), one block could not start and the rest would wait. So the waits have a bound: held longer, the
 kernel gives up, sets a word that says so, and ends cleanly. The test makes that happen on purpose: it has a second

@@ -14,8 +14,8 @@ Added
 
 - Basalt's engine tests (ctest), the CPU-labelled and the GPU-labelled half, run in an image: `test/engine.sh`.
   `release.sh local` runs them before it publishes. A test that fails stops the release unless its failure has
-  been analysed and found not to matter to a user of the image: `test/noncritical/` holds the analysis of each
-  such test, five of them for this version, and the release notes name them.
+  been analysed and found not to matter to a user of the image: `test/noncritical/` holds the analyses, six
+  records for eleven tests in this version, and the release notes name the tests.
 - `Makefile`: every workflow as a target; `make` alone lists them with their arguments.
 - `SECURITY.md`: the security of the container, the image and the releases in one document, and how to report a
   vulnerability.

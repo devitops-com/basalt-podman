@@ -266,6 +266,10 @@ on_main=$(gh api "repos/$src_repo/compare/main...$basalt_commit" --jq .status 2>
     || die "Basalt ${basalt_commit:0:10} is not on GitHub ($src_repo): push it to its main first"
 [[ $on_main == identical || $on_main == behind ]] || die "Basalt ${basalt_commit:0:10} is not on $src_repo's main ($on_main): push it there first"
 basalt_subject=$(git -C "$src" log --format=%s -1)
+# A release runs every model Basalt supports. build.sh builds them all unless BASALT_MODELS names fewer, which is
+# for a build of one's own and not for a release.
+[ "${BASALT_MODELS:-all}" = all ] \
+    || die "BASALT_MODELS is '$BASALT_MODELS': a release holds every model Basalt supports (unset it)"
 packaging_version
 if [ -z "$version_new" ]; then
     [ "$(git rev-parse HEAD)" = "$version_commit" ] && [ -z "$(git status --porcelain --untracked-files=no)" ] \
@@ -394,6 +398,7 @@ push_tags "${tags[@]}" || { git tag -d "${tags[@]}" > /dev/null; exit 1; }
     echo "| Kind | rel-: Basalt compiled from source on a local host |"
     echo "| Basalt | $basalt_version plus the commits up to [${basalt_commit:0:8}](https://github.com/$src_repo/commit/$basalt_commit), the main of $src_repo |"
     echo "| Built | locally, by \`./release.sh local\`; Basalt's server and engine tests run in the image first; not attested |"
+    echo "| Models | every model Basalt supports at this commit, as in Basalt's own release |"
     echo "| Python | 3.14.11, with each package Basalt lists at its newest release |"
     echo "| The other kind | gh- releases: Basalt's official release archive, built and attested on GitHub |"
     echo
@@ -409,7 +414,7 @@ push_tags "${tags[@]}" || { git tag -d "${tags[@]}" > /dev/null; exit 1; }
     echo "| Image | \`$image_remote:$tag\` = \`$image_remote@$digest\` (also in \`image.txt\`) |"
     echo "| SBOM | \`sbom.spdx.json\` (Syft, attached) |"
     echo "| Tests | Basalt's server tests in this image: $tests |"
-    echo "| Engine tests | in this image, on the build host's card: $engine_tests${engine_noncritical:+. Failed, and analysed as not critical for a user of this image ([the analyses](https://github.com/$gh_repo/tree/$version/test/noncritical)): $engine_noncritical} |"
+    echo "| Engine tests | in this image, on the build host's card: $engine_tests. Skipped are the tests that need a model's pack, a second card or AVX-512 where the build host has none${engine_noncritical:+. Failed, and analysed as not critical for a user of this image ([the analyses](https://github.com/$gh_repo/tree/$version/test/noncritical)): $engine_noncritical} |"
     echo
     echo "### Security at release time"
     echo

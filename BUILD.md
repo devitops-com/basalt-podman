@@ -455,8 +455,11 @@ that this build is nothing but the tests:
   `readelf`, `cuobjdump`), each added only where the image has no file of that name. The CUDA library, the C and
   C++ libraries and the Python in use are the image's.
 
-A few tests name a model pack under the tree's `models/` and are skipped without it; one is for AVX-512 and runs
-only on a CPU that has it. Skipped tests are listed and do not fail the run.
+Some tests cannot run on every machine, and are skipped: those that need a model's pack (a few name it under
+the tree's `models/`, others take it from a variable of their own, such as `BASALT_QWEN35_PACK`, which this
+script does not pass on), those that need a second card, and one for AVX-512, which runs only on a CPU that has
+it. Skipped tests are listed and do not fail the run. What they would have shown is then not shown: with the
+pack of one model on the machine, the other models are tested as far as their tests need no pack.
 
 | Variable | Default | |
 | --- | --- | --- |
@@ -479,9 +482,14 @@ failure is analysed: what the test checks, what exactly fails, and whether that 
 - **It matters:** it is fixed, and until then it fails the run and stops a release.
 - **It does not matter:** it gets a record, `test/noncritical/<test>.md`, with the analysis, the kind of image
   it holds for (`- Images: rel-`, `gh-` or `all`) and, under "Failure lines", the lines of the test's output that
-  name what failed. The run then lets that test's failure through, as long as it is the same failure: the
-  lines of the output that hold `FAIL`, `unexpected` or `CUDA error` have to be the record's, one for one.
+  name what failed. Several tests that fail in one way share a record, which names them in a line `- Tests:`.
+  The run then lets that test's failure through, as long as it is the same failure: the lines of the output
+  that hold `FAIL`, `unexpected` or `CUDA error`, or begin with `skip:`, have to be the record's, one for one.
   Another check of that test failing is a new failure, and fails the run.
+
+A line beginning with `skip:` is among them because of one case: a test of Basalt that cannot run says so in
+such a line and ends with 77, and ctest counts that as failed wherever Basalt's registration of the test does
+not name 77 as its code for skipped. Such a test has not failed and has not been run, and its record says so.
 
 The script says which failed tests are of which kind, and ends with 0 only where none is left unanalysed. A
 record states what would change its verdict; it is read again when Basalt, the card or the driver changes.
@@ -664,7 +672,7 @@ Their findings at release time and today, and their SBOMs:
 | Command | Options | |
 | --- | --- | --- |
 | `publish vX.Y.Z` | `--basalt-release vA.B.C`, `--install`, `--yes` | a gh- release, by the release workflow; follows the run to the end (Ctrl-C stops the following, not the run), and with `--install` installs the release here |
-| `local vX.Y.Z` | `--yes` | a rel- release, built, tested and published from this machine; `BASALT_SRC` names the Basalt checkout |
+| `local vX.Y.Z` | `--yes` | a rel- release, built, tested and published from this machine; `BASALT_SRC` names the Basalt checkout. A release holds every model Basalt supports: with `BASALT_MODELS` set to fewer, the command stops |
 | `dry-run` | `--basalt-release vA.B.C`, `--branch NAME`, `--yes` | the build and the scans of a branch as pushed (default `main`) on GitHub; publishes nothing, and leaves the SBOM and the scan as the run's artifact `sbom-and-scan` |
 | `install [TAG \| latest]` | | verify a gh- release's image, pull it by digest, switch the units to it |
 

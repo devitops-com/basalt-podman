@@ -6,9 +6,10 @@
 
 ## What the test checks
 
-The kernels behind the 4-bit KV cache formats, among them `nvfp4`, the format the installer's configuration
-uses: the rotation applied before quantising, the quantiser, the kernel that appends rows to the cache and the one
-that reads them back. Five steps.
+The kernels behind the 4-bit KV cache formats of the architecture `qwen4exp`, which Qwen4-35B-A3B and
+Qwen3.8-Flash-Next share, among them `nvfp4`, the format the installer's configuration uses: the rotation applied
+before quantising, the quantiser, the kernel that appends rows to the cache and the one that reads them back.
+Five steps. No other model's code calls these kernels.
 
 ## What fails
 

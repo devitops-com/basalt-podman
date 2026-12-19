@@ -253,16 +253,38 @@ test/engine.sh: it after the tests, or STOP_SERVICE=yes to have this script do b
 fi
 
 # ---- the verdict. A test that did not pass and was not skipped fails the run, unless it has been analysed and found
-# not to matter to a user of the image. Its record is then NONCRITICAL/<test>.md, the record is for this kind of image,
-# and the failure is the one the record describes: the lines of the test's output that name a failure are the
-# record's "Failure lines", one for one. Any other failure of that test is a new one.
+# not to matter to a user of the image. Its record is then NONCRITICAL/<test>.md, or the record there whose
+# "- Tests:" line names it (several tests that fail in one way share a record); the record is for this kind of
+# image; and the failure is the one the record describes: the lines of the test's output that name a failure are
+# the record's "Failure lines", one for one. Any other failure of that test is a new one.
+#
+# A line that begins with "skip:" counts among them: a test of Basalt that cannot run says so and ends with 77, and
+# ctest calls that a failure wherever Basalt's registration of the test does not name 77 as its code for skipped.
 not_passed() { awk -F'\t' '$2 != "Passed" && $2 != "Skipped" { print $1 }' "$@" | sort -u; }
 failure_lines() {   # TEST LOG...: the lines of that test's output that name a failure
     awk -v name="$1" '
         FNR == 1 { inside = 0 }
         / Test +#[0-9]+: / { inside = ($0 ~ (" Test +#[0-9]+: " name " ")); next }
         /^ *Start +[0-9]+: / || /% tests passed/ { inside = 0 }
-        inside' "${@:2}" | grep -E 'FAIL|unexpected|CUDA error' | sed 's/[[:space:]]*$//' || true
+        inside' "${@:2}" | grep -E 'FAIL|unexpected|CUDA error|^skip:' | sed 's/[[:space:]]*$//' || true
+}
+record_for() {      # TEST: the path of its record, if it has one
+    local record names name
+    [ -n "$noncritical" ] || return 1
+    if [ -f "$noncritical/$1.md" ]; then
+        printf '%s\n' "$noncritical/$1.md"
+        return 0
+    fi
+    for record in "$noncritical"/*.md; do
+        [ -f "$record" ] || continue
+        read -r -a names <<< "$(sed -n 's/^- Tests: *//p' "$record")"
+        for name in "${names[@]}"; do
+            [ "$name" = "$1" ] || continue
+            printf '%s\n' "$record"
+            return 0
+        done
+    done
+    return 1
 }
 recorded_lines() {  # RECORD: the lines of its "Failure lines" block
     awk '/^## Failure lines/ { want = 1; next }
@@ -286,8 +308,7 @@ done
 bad=$(not_passed "${ours[@]}")
 analysed='' open=''
 for t in $bad; do
-    record=$noncritical/$t.md
-    if [ -z "$noncritical" ] || [ ! -f "$record" ]; then
+    if ! record=$(record_for "$t"); then
         open+="$t "
     elif ! for_this_image "$record"; then
         open+="$t "
