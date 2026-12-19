@@ -202,7 +202,7 @@ run_tests() {   # HALF NAME PODMAN-ARGUMENTS... -- CTEST-ARGUMENTS...
         return 0
     fi
     say "$name tests of Basalt ${commit:0:10} in $image"
-    rm -f "$stamp"
+    [ -n "$partial" ] || rm -f "$stamp"         # a run of some tests leaves the whole half's results as they are
     podman run --rm --network none "${as_user[@]}" "${podman_args[@]}" "${mounts[@]}" "$test_image" \
         --test-dir /src/build --output-on-failure "$@" > "$log" 2>&1 || status=$?
     results "$log" > "$tsv"
@@ -215,6 +215,12 @@ run_tests() {   # HALF NAME PODMAN-ARGUMENTS... -- CTEST-ARGUMENTS...
     fi
     sync "$log" "$tsv" 2> /dev/null || true        # on disk now, whatever the next half does to the machine
     summary "$name" "$tsv"
+    # ctest failed, and no line of its log says which test did (its own arguments can change those lines): the
+    # run failed all the same.
+    if [ "$status" -ne 0 ] && ! awk -F'\t' '$2 != "Passed"' "$tsv" | grep -q .; then
+        say "ctest failed and its log names no test that did ($log)"
+        failed=1
+    fi
     say "$name tests: ctest's exit status $status, log $log"
 }
 
