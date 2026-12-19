@@ -17,8 +17,8 @@
 #   BASALT_SRC      the Basalt checkout (default ~/git/basalt); HEAD is the image's source of truth (source build)
 #   BASALT_TARBALL  a Basalt release archive: build from it instead (release build)
 #   BASALT_TARBALL_COMMIT  the Basalt commit of that release (its tag's commit), for the label (release build)
-#   BASALT_MODELS   models compiled into the engine (source build; default qwen4exp; "all", or a ";" list — Basalt's
-#                   cmake/models.cmake)
+#   BASALT_MODELS   models compiled into the engine (source build; default all, as Basalt's own build; or a ";"
+#                   list of architecture ids — Basalt's cmake/models.cmake)
 #   BUILD_JOBS      parallel compile jobs for the engine (source build; default: Ninja's, CPU threads + 2; lower it on a
 #                   small-RAM machine whose compile gets OOM-killed)
 #   CUDA_IMAGE      the builder base and the CUDA libraries' source (default docker.io/nvidia/cuda:13.1.2-devel-ubuntu24.04;
@@ -162,7 +162,7 @@ podman build \
     --build-arg "CUDA_IMAGE=$cuda_image" \
     --build-arg "DEBIAN_IMAGE=$debian_image" \
     --build-arg "DISTROLESS_IMAGE=$distroless_image" \
-    --build-arg "BASALT_MODELS=${BASALT_MODELS:-qwen4exp}" \
+    --build-arg "BASALT_MODELS=${BASALT_MODELS:-all}" \
     --build-arg "BUILD_JOBS=${BUILD_JOBS:-}" \
     --build-arg "UV_VERSION=${UV_VERSION:-0.14.0}" \
     --build-arg "UV_TARGET=$uv_target" \

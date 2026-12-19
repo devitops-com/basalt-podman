@@ -25,7 +25,7 @@
 # failure is analysed, and where it does not matter to a user of the image it gets a record (NONCRITICAL below).
 #
 #   BASALT_SRC     a Basalt checkout that has the image's commit (default ~/git/basalt); it is read, never changed
-#   BASALT_MODELS  for an image built here from source: the models it was built with (default qwen4exp, as build.sh)
+#   BASALT_MODELS  for an image built here from source: the models it was built with (default all, as build.sh)
 #   CUDA_IMAGE     the CUDA devel image to compile in, when the default (see above) is not the one
 #   MODEL_DIR      a folder of model packs, mounted as the tree's models/: the few tests that name a pack there
 #                  (Basalt's own file names) run with it and are skipped without
@@ -116,7 +116,7 @@ case $version in
         # The builder stage of image/Containerfile: its CUDA image and its configure line.
         default_cuda_image=$(sed -n 's/^ARG CUDA_IMAGE=//p' "$repo/image/Containerfile")
         flags=(-DCMAKE_BUILD_TYPE=Release -DBASALT_PYTHON_ENV=OFF -DBASALT_CUDA_RUNPATH=OFF
-               "-DBASALT_MODELS=${BASALT_MODELS:-qwen4exp}") ;;
+               "-DBASALT_MODELS=${BASALT_MODELS:-all}") ;;
 esac
 [ ${#flags[@]} -gt 0 ] || die "no cmake flags for $image"
 cuda_image=${CUDA_IMAGE:-$default_cuda_image}

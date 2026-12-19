@@ -24,6 +24,8 @@ Added
 
 Changed
 
+- An image built here holds the engine for every model Basalt supports, as Basalt's own release does. Until now
+  it held the one for Qwen4-35B-A3B and Qwen3.8-Flash-Next alone.
 - Images built here use uv 0.14.0 and CPython 3.14.11. CPython 3.14.11 fixes 15 security issues of 3.14.10.
 - A build from source resolves Basalt's lock file for every Python that Basalt supports (3.12 to 3.14), as Basalt
   resolves its own, and no longer for the image's Python alone. Basalt's tests ask that of the file since 0.10.0.

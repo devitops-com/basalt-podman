@@ -43,10 +43,10 @@ release workflow runs `./build.sh` in one. The guides stay there for the links t
 - **Models**: mounted read-only at `/models` (default host folder `~/.local/share/basalt`): the `.basalt` pack and
   `basalt_config.json`. [`get.sh`](README.md#install) downloads the pack on the host and writes the configuration,
   where the folder has none. Which models Basalt serves, their packs and what each needs is in
-  [Basalt's models docs](https://github.com/jesdga95/basalt/blob/main/docs/models/index.md). A gh- image holds the
-  engine for every architecture of Basalt's release. An image built here holds it for the architectures
-  `BASALT_MODELS` names (default `qwen4exp`, which Qwen4-35B-A3B and Qwen3.8-Flash-Next share): serving another
-  model means building with its architecture id.
+  [Basalt's models docs](https://github.com/jesdga95/basalt/blob/main/docs/models/index.md). Every image holds the
+  engine for every model Basalt supports: a gh- image as Basalt's release has it, an image built here because
+  `BASALT_MODELS` is `all` unless a build names fewer. Qwen4-35B-A3B is the model the installer sets up, not the
+  only one the image runs.
 - **Cache**: `~/.cache/basalt`, mounted read-write: the engine log (`<model id>/engine.log`), the conversation disk
   cache (`<model id>/conversations`) and the token totals (`basalt_config.totals.json`).
 - **Network**: the `basalt` container is on an internal network only (`basalt-internal`, 10.89.5.0/24), with no
@@ -212,7 +212,7 @@ line (`make test IMAGE=ghcr.io/devitops-com/basalt:gh-v0.5.1_basalt-v0.9.0`):
 | Variable | Default | For |
 | --- | --- | --- |
 | `BASALT_SRC` | `~/git/basalt` | the Basalt checkout: the build, the tests, `release-local` |
-| `BASALT_MODELS` | `qwen4exp` | the build, and the engine tests of an image built here |
+| `BASALT_MODELS` | `all` | the build, and the engine tests of an image built here |
 | `IMAGE` | `localhost/basalt:latest` | the image the test targets and `install` act on, by its whole name |
 | `STOP_SERVICE` | `yes` | the GPU-labelled engine tests: stop the `basalt` service for them and start it again |
 | `MODEL_DIR` | none | the engine tests: a folder of model packs for the few tests that name one |
@@ -296,7 +296,7 @@ git -C ~/git/basalt pull                 # or commit, or switch to what you want
 | `BASALT_SRC` | `~/git/basalt` | the Basalt checkout. Its HEAD is the image's source: uncommitted changes stay out, and the script refuses a tree that has some |
 | `FORCE` | | `1` builds HEAD all the same, without the changes |
 | `BASALT_TARBALL`, `BASALT_TARBALL_COMMIT` | | build from a Basalt release archive instead, as the release workflow does; the commit is for the image's label |
-| `BASALT_MODELS` | `qwen4exp` | the architectures compiled into the engine: `all`, or a list with `;` between (Basalt's `cmake/models.cmake`) |
+| `BASALT_MODELS` | `all` | the architectures compiled into the engine: every model Basalt supports, or a list of architecture ids with `;` between (Basalt's `cmake/models.cmake`) |
 | `BUILD_JOBS` | the CPU's threads + 2 | parallel compile jobs |
 | `CUDA_IMAGE` | `docker.io/nvidia/cuda:13.1.2-devel-ubuntu24.04` | the builder, and where the CUDA library comes from; a release archive needs Basalt's runtime image |
 | `DEBIAN_IMAGE` | `docker.io/library/debian:trixie-slim` | the base of the other build stages |
@@ -326,8 +326,8 @@ once no unit uses them; `install.sh` prints the ID the units run.
    This stage comes first, so that a network failure stops the build before the compile.
 2. **builder**. From the source, on `nvidia/cuda:13.1.2-devel-ubuntu24.04`: unpacks the archive (a stand-in for
    `git` lets Basalt stamp the commit that `build.sh` archived), configures and builds as Basalt's release
-   workflow does (`Release`, no tests, `-DBASALT_PYTHON_ENV=OFF`, `-DBASALT_CUDA_RUNPATH=OFF`, and
-   `-DBASALT_MODELS=qwen4exp` by default) and packs the tree with Basalt's own `tools/package_release.py`. From a
+   workflow does (`Release`, no tests, `-DBASALT_PYTHON_ENV=OFF`, `-DBASALT_CUDA_RUNPATH=OFF`, and every model
+   unless `BASALT_MODELS` names fewer) and packs the tree with Basalt's own `tools/package_release.py`. From a
    release archive, on Basalt's CUDA runtime image (`nvidia/cuda:13.0.2-runtime-ubuntu24.04` at Basalt 0.10.0):
    unpacks the archive as it is. Either way the result is Basalt's release layout (`bin`, `serve` without its
    tests, three tools, `data`, `docs` without its web-only folders, the licences) and cuBLAS from this stage's
@@ -461,7 +461,7 @@ only on a CPU that has it. Skipped tests are listed and do not fail the run.
 | Variable | Default | |
 | --- | --- | --- |
 | `BASALT_SRC` | `~/git/basalt` | the Basalt checkout |
-| `BASALT_MODELS` | `qwen4exp` | for an image built here: the models it was built with |
+| `BASALT_MODELS` | `all` | for an image built here: the models it was built with |
 | `CUDA_IMAGE` | read from the image's kind, as above | another CUDA devel image to compile in |
 | `MODEL_DIR` | | a folder of model packs, mounted as the tree's `models/` |
 | `STOP_SERVICE` | `no` | `yes` stops the `basalt` service for the GPU-labelled half and starts it again; otherwise a running service is a reason to refuse |

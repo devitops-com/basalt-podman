@@ -159,7 +159,7 @@ RUN printf '#!/bin/sh\ncase "$*" in\n  *"rev-parse --short=10 HEAD"*) echo "%s" 
 
 # Source build only. Models compiled into the engine (cmake -DBASALT_MODELS): "all" builds every model (as Basalt's
 # release does); a semicolon list of architecture ids from Basalt's cmake/models.cmake builds only those.
-ARG BASALT_MODELS=qwen4exp
+ARG BASALT_MODELS=all
 
 # Source build only. Parallel compile jobs; empty = Ninja's default (CPU threads + 2). Lower it where the compile would
 # be OOM-killed: BUILD_JOBS=8 ./build.sh.

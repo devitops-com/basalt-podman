@@ -9,8 +9,9 @@
 
 # The Basalt checkout: a source build takes its HEAD, and the tests of an image are read from it.
 BASALT_SRC ?= $(HOME)/git/basalt
-# The models compiled into the engine of a source build, and into the engine tests of such an image.
-BASALT_MODELS ?= qwen4exp
+# The models compiled into the engine of a source build, and into the engine tests of such an image: all of
+# Basalt's, or a list of architecture ids with `;` between.
+BASALT_MODELS ?= all
 # The image that the test and install targets act on, by its whole name.
 IMAGE ?= localhost/basalt:latest
 # Engine tests, GPU half: yes stops the basalt service for it and starts it again; no refuses while it runs.
