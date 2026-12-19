@@ -66,8 +66,8 @@ Nothing needs answering on the way. `get.sh`:
 
 It installs the release marked **Latest** on the [releases page](https://github.com/devitops-com/basalt-podman/releases):
 Basalt's official release, in an image built and attested on GitHub. The pre-releases listed there are something else:
-builds of Basalt's development branch, made on a local machine with newer Python packages and no attestation
-([BUILD.md](BUILD.md#releases)); `get.sh` does not install those.
+builds of the current commit on Basalt's main branch, made on a local machine with newer Python packages and no
+attestation ([BUILD.md](BUILD.md#releases)); `get.sh` does not install those.
 
 What is there already stays: a model folder that has a `basalt_config.json` is left as it is, and a later run keeps the
 folder, the key and the other options of the install. Run the command again to move to a newer release (that restarts

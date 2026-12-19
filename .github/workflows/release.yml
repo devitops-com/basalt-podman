@@ -347,7 +347,7 @@ jobs:
           | Basalt | ${BASALT_TAG} |
           | Built | on GitHub, by the release workflow; build provenance and SBOM attested |
           | Python | ${PYTHON}, with the package versions Basalt pins |
-          | The other kind | rel- pre-releases: Basalt's development branch compiled on a local host, with a newer Python and newer packages, not attested |
+          | The other kind | rel- pre-releases: the current commit on Basalt's main branch, compiled on a local host, with a newer Python and newer packages, not attested |
 
           The gh- and rel- releases of one packaging version (here ${VERSION}) are tags on the same commit of this repository, so GitHub's "compare" shows no difference between them: they differ in the image, not in this repository's files. [What the two kinds are](https://github.com/${GITHUB_REPOSITORY}/blob/main/BUILD.md#releases).
 

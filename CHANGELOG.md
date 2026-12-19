@@ -42,6 +42,8 @@ Changed
 Fixed
 
 - The two Containerfiles of the engine tests name a user that is not root.
+- `README.md`, `SECURITY.md` and the release pages said that a rel- release is built from Basalt's development
+  branch. It is built from the current commit on Basalt's main branch, and they say so now.
 
 ## v0.5.1 (2026-12-19)
 

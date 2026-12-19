@@ -391,7 +391,7 @@ push_tags "${tags[@]}" || { git tag -d "${tags[@]}" > /dev/null; exit 1; }
 # of release of one version are tags on one commit, so GitHub's compare shows no difference), the image by digest,
 # the SBOM, the fixable findings at release time.
 {
-    echo "**Basalt's development branch at ${basalt_commit:0:8}** ($basalt_version and later commits), compiled on a local build host with the newest Python packages. A pre-release: not built on GitHub and **not attested**. [\`get.sh\`](https://github.com/$gh_repo#install) does not install it: the official release is the one marked Latest."
+    echo "**Basalt's main branch at ${basalt_commit:0:8}** ($basalt_version and later commits), compiled on a local build host with the newest Python packages. A pre-release: not built on GitHub and **not attested**. [\`get.sh\`](https://github.com/$gh_repo#install) does not install it: the official release is the one marked Latest."
     echo
     echo "| At a glance | |"
     echo "| --- | --- |"

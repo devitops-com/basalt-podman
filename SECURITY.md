@@ -230,8 +230,8 @@ What stands in for that proof:
 ## Releases and their provenance
 
 There are two kinds of release, and [BUILD.md](BUILD.md#releases) describes both in full. A gh- release is Basalt's
-official release archive, unchanged, in an image that GitHub's runners build. A rel- release is a commit of
-Basalt's development branch, compiled on the maintainer's machine. What that means for trust:
+official release archive, unchanged, in an image that GitHub's runners build. A rel- release is the current commit
+on Basalt's main branch, compiled on the maintainer's machine. What that means for trust:
 
 | | gh- | rel- |
 | --- | --- | --- |
