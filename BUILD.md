@@ -550,14 +550,16 @@ installers. It does not test Basalt or the NVIDIA driver. In each guest:
 2. a user without `sudo` runs `get.sh` as README has it, piped into bash. It has to stop while the host is not
    ready, and say why: first where SELinux keeps containers from devices, then where there is no CDI
    specification;
-3. the administrator does those two things, and `get.sh` has to install: it downloads a model pack of one megabyte,
-   writes the configuration, makes the key, writes the units and starts the service;
+3. the administrator does those two things, and `get.sh` has to install: it downloads a small file in place of a
+   model pack, writes the configuration, with image input on because that file has the section of an image encoder,
+   makes the key, writes the units and starts the service;
 4. the installed service is checked: it runs as the user; the model folder is read-only and the cache writable in
    the container, and what it writes is the user's own on the host; the device is there and may be opened; the
    container has no route out, while a container on podman's default network has one; the API wants the key;
    linger is on; a killed server is restarted; the health check has its timer, passes, and fails for a server that
    hangs; a second run of `get.sh` starts the service anew and keeps the key and the configuration, with a key
-   file that only its owner may read and with `*` for the host names; a stop gets the time the server needs, and a
+   file that only its owner may read and with `*` for the host names; a pack without an image encoder, and a file
+   that is no pack, get a configuration without image input; a stop gets the time the server needs, and a
    start waits for the model;
 5. the guest is rebooted, and the API has to answer again before the service's user has logged in; where SELinux
    is on, it must have refused the service nothing.

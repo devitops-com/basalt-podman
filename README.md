@@ -125,8 +125,9 @@ To work with it from a coding agent, [CLIENTS.md](CLIENTS.md) has the configurat
 the DeepSeek Harness, OpenCode and pi.
 
 Basalt's settings are in `basalt_config.json` in the model folder; restart the service after an edit. The installer
-sets a context of 65,536 tokens and the `nvfp4` KV cache, which fit the smallest supported card, and
-[`fit-max-tokens`](CLIENTS.md#fit-max-tokens). A card with more memory takes a larger context
+sets a context of 65,536 tokens and the `nvfp4` KV cache, which fit the smallest supported card,
+[`fit-max-tokens`](CLIENTS.md#fit-max-tokens), and [image input](CLIENTS.md#images) where the model reads images. A
+card with more memory takes a larger context
 ([Basalt's configuration reference](https://github.com/jesdga95/basalt/blob/main/docs/configuration/index.md)).
 The address, the port, the API key and the allowed host names are not read from that file: the service's command
 line sets them, from the installer's options, so change them by running the installer again.

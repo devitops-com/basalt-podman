@@ -91,6 +91,46 @@ restart the service:
 systemctl --user restart basalt
 ```
 
+### Images
+
+An agent sends images as well as text: a screenshot from its browser tool (Playwright, for example), or a picture file
+it opens. Basalt reads them where the model's entry in `basalt_config.json` has `"vision": "dynamic"`, and `/health`
+then says `"images": true`. Without the setting it refuses the request (HTTP 400, `this server was started without
+image input (--vision), so it cannot read images`). The image stays in the conversation, so the server refuses every
+later request of that session too.
+
+`get.sh` writes the setting into a new `basalt_config.json` when the model file has an image encoder. Where yours does
+not have it (an earlier install, or a config you wrote), add it and restart the service:
+
+```json
+"models": [{ "model": "Qwen4-35B-A3B-NVFP4.basalt", "alias": "qwen4", "gpu": "0", "max-context": 65536, "kv": "nvfp4",
+             "fit-max-tokens": true, "vision": "dynamic" }],
+```
+
+```sh
+systemctl --user restart basalt
+```
+
+- **Memory**: `dynamic` holds no GPU memory between images. While it reads one, it borrows some of what the model holds
+  on the card
+  ([Basalt's description](https://github.com/jesdga95/basalt/blob/main/docs/running.md#vision---vision)).
+- **Models**: the row "Images" of
+  [Basalt's table of models](https://github.com/jesdga95/basalt/blob/main/docs/models/index.md) says which ones read
+  images. With a model file that has no image encoder, the server does not start while the setting is there (`this
+  model file has no vision projector (vision/mmproj); drop --vision`).
+- **Context**: an image takes tokens according to its size. Measured with Qwen4: 880 for 1280 x 720 pixels, 2,040 for
+  1920 x 1080, 7,500 for a page of 1920 x 4000. On a context of 65,536 tokens, keep the browser window small and avoid
+  screenshots of whole pages.
+- **Limits**: an image may have up to 32 MiB and 64 megapixels. Video is off ([why](SECURITY.md#the-image)).
+- **Saved conversations**: Basalt keeps long conversations on disk for the settings they were made with. After you add
+  or remove `vision`, it reads each of them once more from the beginning.
+
+The agent has to know as well that the model reads images. Claude Code, Codex and Gemini CLI send them without a
+setting. DeepSeek Harness, OpenCode and pi send them only when the model's entry in their own configuration says so, as
+the ones below do; for a server without image input, take `image` out of those entries. Tested on 26 December 2026
+against Basalt 0.11.0: each agent, in the version named above (Claude Code in 2.1.358), opened a screenshot and named
+the code printed in it; Claude Code also took one itself, with Playwright.
+
 ### The reasoning effort
 
 Keep it fixed within a long conversation. Qwen4 states the effort in the first system turn, so a change makes the
@@ -287,6 +327,7 @@ Providers for every profile go into the home patch, `~/.dsh/cordis.patch.yml`
           - id: qwen4
             contextWindow: 65536
             maxTokens: 16384
+            input: [text, image]
 - id: agent-default-model
   config:
     provider: basalt
@@ -294,6 +335,7 @@ Providers for every profile go into the home patch, `~/.dsh/cordis.patch.yml`
 ```
 
 - `apiKeyEnv` names the variable that holds the key ([the key](#the-key)), never the key itself.
+- `input` says that the model reads [images](#images); without the line the harness sends it none.
 - The second row makes `qwen4` the model of new sessions. The model picker of the web UI changes it as well.
 - The same provider can be made in the web UI instead: Settings → Models → Add model provider → Custom model API,
   with the protocol OpenAI Chat Completions.
@@ -339,7 +381,7 @@ OpenCode 2, in `~/.config/opencode/opencode.json`:
       "models": {
         "qwen4": {
           "name": "Qwen4-35B-A3B",
-          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+          "capabilities": { "tools": true, "input": ["text", "image"], "output": ["text"] },
           "limit": { "context": 65536, "output": 16384 }
         }
       }
@@ -367,6 +409,7 @@ OpenCode 1 reads the same file in its older form (OpenCode 2 reads this form too
       "models": {
         "qwen4": {
           "name": "Qwen4-35B-A3B",
+          "modalities": { "input": ["text", "image"], "output": ["text"] },
           "limit": { "context": 65536, "output": 16384 }
         }
       }
@@ -379,6 +422,8 @@ OpenCode 1 reads the same file in its older form (OpenCode 2 reads this form too
   service that does not see what a shell exported after the service started.
 - `limit.context` is the server's `max_context`, and it has to be there: OpenCode 2 assumes 200,000 tokens for a
   model it does not know, and OpenCode 1 does not compact at all without it.
+- `capabilities.input` (`modalities.input` in OpenCode 1) says that the model reads [images](#images). OpenCode 1 sends
+  it none without the line.
 - `agents.title.model` (`small_model` in OpenCode 1) keeps the call that names a session on Basalt.
 - `model` makes `basalt/qwen4` the model OpenCode starts with.
 
@@ -399,7 +444,8 @@ The provider goes into `~/.pi/agent/models.json` ([pi's guide to it](https://doc
       "api": "openai-completions",
       "apiKey": "!head -1 ~/.config/basalt/api-key",
       "models": [
-        { "id": "qwen4", "name": "Qwen4-35B-A3B", "reasoning": true, "contextWindow": 65536, "maxTokens": 16384 }
+        { "id": "qwen4", "name": "Qwen4-35B-A3B", "reasoning": true, "input": ["text", "image"],
+          "contextWindow": 65536, "maxTokens": 16384 }
       ]
     }
   }
@@ -415,6 +461,7 @@ and the model pi starts with into `~/.pi/agent/settings.json` (add the two keys 
 - `apiKey`: a leading `!` runs the command and takes its output. `"$BASALT_API_KEY"` reads the variable; without the
   `$` pi takes the text itself for the key.
 - `contextWindow` is the server's `max_context`: pi assumes 128,000 tokens where it is missing.
+- `input` says that the model reads [images](#images); without it pi sends none.
 - `"reasoning": true` turns pi's thinking levels on for the model (`--thinking high`, `/thinking`).
 - pi compacts between your turns, when fewer than 16,384 tokens of `contextWindow` are free; a single turn that reads
   more than the context holds is refused by the server, and `pi -p` then prints nothing.
@@ -438,6 +485,10 @@ journalctl --user -u basalt -f
   server's context. Either the agent's context figure is larger than the server's `max_context` (correct it), or one
   step brought in more than the context holds, several large files read at once for example, which no compaction
   mends: ask for them one at a time, or raise `max-context`.
+- **HTTP 400, `this server was started without image input (--vision), so it cannot read images`**: the server's config
+  lacks [`vision`](#images). The session works again once the server has it.
+- **The agent says that it cannot see an image**, and the server's console shows no refusal: the agent's own
+  configuration does not say that the model reads [images](#images).
 - **No connection from another machine**: an install with `--publish 127.0.0.1:8080` serves the machine itself
   only, and a firewall on the server keeps the port closed until root opens it
   ([HOSTS.md](HOSTS.md#the-firewall)).

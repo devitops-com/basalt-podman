@@ -26,7 +26,8 @@ What it does. Nothing needs answering on the way, and what is there already stay
   3. asks Basalt's own doctor, in that image, whether this machine can run it: the NVIDIA driver, a GPU that podman
      can hand to a container, cuBLAS. It stops with the doctor's findings otherwise, before any large download;
   4. makes the model folder, downloads the model pack from Hugging Face (resumable; checked against its SHA-256) and
-     writes a basalt_config.json. A folder that has a basalt_config.json is left as it is: models and config are yours;
+     writes a basalt_config.json, with image input on where the model can read images. A folder that has a
+     basalt_config.json is left as it is: models and config are yours;
   5. on a first install makes an API key; a later run keeps what is installed, the key or none;
   6. runs the release's install.sh, which writes the Quadlet units, has systemd start the service at boot (linger)
      and (re)starts it, waiting for the model.
@@ -148,6 +149,28 @@ fetch_pack_file() {
     [ "$got" = "$model_dir/$file" ] || mv "$got" "$model_dir/$file"
 }
 
+# Whether the release's Basalt reads images with the pack: "yes", "no", or else the reason why it does not say. A server
+# told to read images ("vision" in its config) does not start with a pack that has no image encoder, and neither
+# `config check` nor `doctor` looks for one. So this asks, in the image, the function the server itself asks at its
+# start. It reads the head and the metadata of the pack, and needs no GPU.
+pack_reads_images() {                               # pack_reads_images IMAGE MODELS_MOUNT PACK_FILE
+    local answer
+    answer=$(basalt --entrypoint /opt/basalt/.venv/bin/python -v "$2" "$1" -I -c '
+import sys
+sys.path.insert(0, "/opt/basalt")
+from serve.engine.modelfile import ModelSpec, model_config
+try:
+    model_config(ModelSpec(sys.argv[1], vision="dynamic"), "/opt/basalt/bin/basalt")
+except ValueError as error:
+    if "drop --vision" not in str(error):
+        raise
+    print("no")
+else:
+    print("yes")
+' "/models/$3" 2>&1) || true                        # a failure is an answer too: its last line says what failed
+    printf '%s\n' "${answer##*$'\n'}"
+}
+
 main() {
     local repo owner config_home data_home conf
     repo=${BASALT_PODMAN_REPO:-devitops-com/basalt-podman}
@@ -258,7 +281,7 @@ main() {
             echo "  leave $model_dir as it is: it has a basalt_config.json"
         else
             echo "  make $model_dir, download $pack_file from huggingface.co/$hf_repo into it"
-            echo "  and write $config ($max_context tokens of context, $kv KV)"
+            echo "  and write $config ($max_context tokens of context, $kv KV, image input if the model can read images)"
         fi
         if [ -n "$no_key" ]; then echo "  install without an API key"
         elif [ -n "$key_file" ]; then echo "  use the API key in $key_file"
@@ -325,7 +348,7 @@ main() {
     printf '  %s\n' "${report//$'\n'/$'\n'  }"
 
     # ---- 4. the model folder, the pack, basalt_config.json -----------------------------------------------------------
-    local prefix part next code model_alias tmp_config models
+    local prefix part next code model_alias tmp_config models reads_images vision images
     if [ -f "$config" ]; then
         say "$model_dir has a basalt_config.json: the folder, its models and the config stay as they are"
         [ -z "$model_options" ] \
@@ -348,6 +371,17 @@ main() {
             done
         fi
         model_alias=${pack_file%%-*}; model_alias=${model_alias%.basalt}; model_alias=${model_alias,,}
+        models=$(models_mount)
+        reads_images=$(pack_reads_images "$image" "$models" "$pack_file")
+        vision='' images='text only'
+        case $reads_images in
+            yes) vision=', "vision": "dynamic"' images='text and images' ;;
+            no) say "$pack_file has no image encoder that Basalt $basalt_version can use: image input stays off" ;;
+            *)
+                echo "get.sh: WARNING: Basalt does not say whether $pack_file reads images: image input stays off." >&2
+                echo "get.sh:          (${reads_images:-no answer})" >&2
+                echo "get.sh:          To switch it on: https://github.com/$repo/blob/main/CLIENTS.md#images" >&2 ;;
+        esac
         tmp_config=$(mktemp "$model_dir/.basalt_config.XXXXXX")
         unfinished=$tmp_config                      # not local: the trap runs after main has returned or exited
         trap 'rm -f "$unfinished"' EXIT
@@ -359,20 +393,21 @@ main() {
 // max-context and kv are set for the smallest supported card: one with more memory takes a larger context.
 // fit-max-tokens: a request that asks for more room to answer than the context has left gets what is left, and is
 // not refused. Coding agents ask for a fixed, large allowance with every request (CLIENTS.md in basalt-podman).
+// vision: image input, such as an agent's screenshots; "dynamic" holds no GPU memory between two images. Where it is
+// not set, images are refused. Set it only for a model file with an image encoder: the server does not start otherwise.
 {
   "version": 2,
   "models": [{ "model": "$pack_file", "alias": "$model_alias", "gpu": "0", "max-context": $max_context, "kv": "$kv",
-               "fit-max-tokens": true }],
+               "fit-max-tokens": true$vision }],
   "server": { "port": 8080 }
 }
 EOF
         chmod 0644 "$tmp_config"
-        models=$(models_mount)
         basalt -v "$models" "$image" config check "/models/$(basename "$tmp_config")" \
             || die "Basalt's config check refuses the basalt_config.json written for $pack_file (the lines above): nothing is installed"
         mv "$tmp_config" "$config"
         trap - EXIT
-        say "wrote $config: $pack_file as '$model_alias', $max_context tokens of context, $kv KV"
+        say "wrote $config: $pack_file as '$model_alias', $max_context tokens of context, $kv KV, $images"
     fi
     # The whole of it once more, as the service will see it: the config, the model files it names, the GPU.
     models=$(models_mount)

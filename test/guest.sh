@@ -17,17 +17,19 @@
 # get.sh fetches from github.com the newest release's name, that release's image.txt and the release tag's archive, out
 # of which it takes install.sh and the unit templates; and from huggingface.co the model pack. Here a `curl` placed
 # before the real one in PATH answers for them: the archive is this guest's copy of the working tree, and against the
-# stand-in the release is one that does not exist, its image is the stand-in, and the pack is a megabyte of noise. So
-# get.sh itself runs unchanged, and nothing of it is there for the test's sake. The shim writes down every address it
-# is asked for, and refuses any at github.com or ghcr.io that it does not answer itself: what is installed is what
-# the test put there.
+# stand-in the release is one that does not exist, its image is the stand-in, and the packs are small files made here,
+# with the sections get.sh asks Basalt about and no model in them. So get.sh itself runs unchanged, and nothing of it
+# is there for the test's sake. The shim writes down every address it is asked for, and refuses any at github.com or
+# ghcr.io that it does not answer itself: what is installed is what the test put there.
 set -uo pipefail
 
 phase=${1:?a phase}
 family=${2:-}
 bp=/home/bpuser/bp
 release=gh-v0.0.0_basalt-v0.8.0                     # a name of the form get.sh asks for; no such release exists
-pack='bp-test/Tiny-Standin/Tiny-Standin.basalt'     # nor this pack
+pack='bp-test/Tiny-Standin/Tiny-Standin.basalt'     # nor this pack, which has an image encoder,
+text_pack='bp-test/Tiny-Standin/Text-Only.basalt'   # nor this one, which has none,
+odd_pack='bp-test/Tiny-Standin/No-Pack.basalt'      # nor this one, which is noise and no pack at all
 failed=0
 ok() { echo "ok    $*"; }
 fail() { echo "FAIL  $*"; failed=$((failed + 1)); }
@@ -64,15 +66,37 @@ wait_restart() {                                    # wait_restart COUNT SECONDS
 }
 get_sh() { PATH=$bp/shim:$PATH bash -s -- "$@" < "$bp/src/get.sh"; }      # as README has it: piped into bash
 
+# The packs the shim offers, made with Basalt's own writer in the stand-in image: a model's metadata and an empty
+# vocabulary, with and without the section that holds the image encoder; and a megabyte of noise.
+packs() {                                           # packs IMAGE
+    local kind file
+    mkdir -p "$bp/packs"
+    head -c 1048576 /dev/urandom > "$bp/packs/${odd_pack##*/}"
+    for kind in images text; do
+        [ "$kind" = images ] && file=${pack##*/} || file=${text_pack##*/}
+        podman run --rm --network none --entrypoint /opt/basalt/.venv/bin/python "$1" -I -c '
+import json, sys, tempfile
+sys.path.insert(0, "/opt/basalt/tools")
+from model_file import ModelWriter
+with tempfile.NamedTemporaryFile() as file:
+    pack = ModelWriter(file.name)
+    pack.add_bytes("meta", json.dumps({"name": "tiny", "gguf_kv": {"general.architecture": "qwen4exp"}}).encode())
+    pack.add_bytes("tokenizer/vocab.json", b"{}")
+    if sys.argv[1] == "images":
+        pack.add_bytes("vision/mmproj", b"no encoder")
+    pack.close()
+    sys.stdout.buffer.write(open(file.name, "rb").read())' "$kind" > "$bp/packs/$file" < /dev/null \
+            || fail "cannot make the pack $file"
+    done
+}
+
 # The shim. With `standin`, the release, its image and the pack are the test's own; with `release` they are the real
 # ones, and only the tag's archive is replaced by the working tree.
 shim() {
-    local mode=$1 image=${2:-} size sha
+    local mode=$1 image=${2:-}
     mkdir -p "$bp/shim"
     : > "$bp/shim/asked"
-    head -c 1048576 /dev/urandom > "$bp/tiny.basalt"
-    size=$(stat -c %s "$bp/tiny.basalt")
-    sha=$(sha256sum "$bp/tiny.basalt" | cut -d' ' -f1)
+    [ "$mode" != standin ] || packs "$image"
     cat > "$bp/shim/curl" <<EOF
 #!/bin/bash
 real=$(command -v curl)
@@ -98,9 +122,12 @@ case \$url in
         printf 'https://github.com/devitops-com/basalt-podman/releases/tag/%s' '$release' ;;
     https://github.com/*/releases/download/$release/image.txt)
         echo '$image' ;;
-    https://huggingface.co/${pack%/*}/resolve/*/${pack##*/})
-        if [ -n "\$head" ]; then printf 'HTTP/2 200\r\nx-linked-size: %s\r\nx-linked-etag: "%s"\r\n\r\n' '$size' '$sha'
-        else cp '$bp/tiny.basalt' "\$out"; fi ;;
+    https://huggingface.co/${pack%/*}/resolve/*/*.basalt)
+        file='$bp/packs/'\${url##*/}
+        if [ -n "\$head" ]; then
+            printf 'HTTP/2 200\r\nx-linked-size: %s\r\nx-linked-etag: "%s"\r\n\r\n' \
+                "\$(stat -c %s "\$file")" "\$(sha256sum "\$file" | cut -d' ' -f1)"
+        else cp "\$file" "\$out"; fi ;;
     https://github.com/*|https://ghcr.io/*|https://huggingface.co/*)
         echo "the test's curl: $mode mode answers no \$url" >&2; exit 22 ;;
     *) exec "\$real" "\$@" ;;
@@ -141,7 +168,7 @@ refused_phase() {                                   # refused_phase WORDS WHAT: 
 }
 
 install_phase() {
-    local log=$bp/get.log status key before started took report complaints control container answer
+    local log=$bp/get.log status key before started took report complaints control container answer other config warned
 
     standin_image || return
     shim standin "$image"
@@ -152,9 +179,11 @@ install_phase() {
     [ "$status" -eq 0 ] || return
     is "it asked for the release, its image, its archive and the pack, and nothing else of them" \
         "$(asked releases/latest) $(asked image.txt) $(asked archive/refs/tags) $(asked huggingface.co)" "1 1 1 2"
-    is "the downloaded pack is the one offered" "$(sha256sum < "$HOME/.local/share/basalt/${pack##*/}")" "$(sha256sum < "$bp/tiny.basalt")"
+    is "the downloaded pack is the one offered" "$(sha256sum < "$HOME/.local/share/basalt/${pack##*/}")" "$(sha256sum < "$bp/packs/${pack##*/}")"
     holds "get.sh wrote a basalt_config.json for it" \
         grep -q '"model": "Tiny-Standin.basalt", "alias": "tiny"' "$HOME/.local/share/basalt/basalt_config.json"
+    holds "with image input on: the pack has an image encoder" \
+        grep -q '"vision": "dynamic"' "$HOME/.local/share/basalt/basalt_config.json"
 
     is "the user service is active" "$(systemctl --user is-active basalt.service)" active
     is "the start returned with the model loaded (/health on 127.0.0.1:8080)" "$(health | field loaded)" true
@@ -244,6 +273,24 @@ print("reached")' 2>&1 | tail -1)
     is "the host name \"*\" reaches the server as it is" "$(health | field standin.allowed_hosts)" '["*"]'
     is "the API takes the key from a file that only its owner may read" \
         "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $key" http://127.0.0.1:8080/v1/models)" 200
+    # A pack without an image encoder gets a config without image input: the server would not start with it. So does a
+    # file Basalt cannot read, and there get.sh warns that it could not tell. Each goes into a model folder of its own;
+    # the service keeps running meanwhile, and the last call puts its own model folder back into the units.
+    for other in "$text_pack" "$odd_pack"; do
+        config=$HOME/other-models/${other##*/}/basalt_config.json
+        get_sh --no-start --model-dir "${config%/*}" --model "$other" > "$log.other" 2>&1
+        status=$?
+        if [ "$status" -eq 0 ] && grep -q "\"model\": \"${other##*/}\"" "$config" && ! grep -q '"vision":' "$config"; then
+            ok "${other##*/}, which reads no images: installed without image input"
+        else
+            show "$log.other"
+            fail "${other##*/}, which reads no images: exit status $status, config: $(grep -A1 '"model":' "$config" 2>&1)"
+        fi
+        warned=$(grep -c 'WARNING: Basalt does not say whether' "$log.other")
+        is "warnings that get.sh cannot tell (${other##*/})" "$warned" "$([ "$other" = "$odd_pack" ] && echo 1 || echo 0)"
+    done
+    get_sh --no-start --model-dir "$HOME/.local/share/basalt" > "$log.other" 2>&1
+    is "get.sh goes back to the first model folder (exit status)" "$?" 0
     # Where SELinux is on, podman labels the model folder with all that is in it: the home folder is refused, and
     # before anything is labelled.
     if [ -e /sys/fs/selinux/enforce ]; then
