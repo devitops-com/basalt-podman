@@ -235,9 +235,9 @@ on Basalt's main branch, compiled on the maintainer's machine. What that means f
 
 | | gh- | rel- |
 | --- | --- | --- |
-| Attested | SLSA build provenance and an SPDX SBOM, signed through Sigstore, in the public Rekor transparency log, stored beside the image | no |
+| Attested | SLSA build provenance of the image and of the release's files, and an SPDX SBOM of the image, signed through Sigstore, in the public Rekor transparency log, stored beside the image | no |
 | Marked on GitHub | "Latest" | pre-release |
-| Installed by `get.sh` | yes | no |
+| Installed by | the install command in README.md, for the newest; its own `get.sh` | its own `get.sh`, which warns that it is not attested |
 
 The release workflow attests an image before it creates the release, and moves `latest` last. So `latest` never
 names an image without its attestations.
@@ -250,23 +250,38 @@ gh attestation verify oci://ghcr.io/devitops-com/basalt@<digest> --repo devitops
     --predicate-type https://spdx.dev/Document/v2.3
 ```
 
-`release.sh install` runs both before it pulls that digest and switches the units to it.
+From the first release after v0.5.2 on, the files that an installation runs are attested as well. `get.sh` names the
+other one, `install.tar.gz`, and the image by their digests, so it is the one to verify after downloading it:
+
+```sh
+gh attestation verify get.sh --repo devitops-com/basalt-podman
+```
+
+`release.sh install` runs all three before it installs that release.
+
+The attestation also names the workflow that built the image and the commit and the tag it ran from: the release
+workflow of this repository, at the tag of the packaging version. (The images of the releases up to v0.5.2 name the
+branch `main`, which the workflow ran from until then.)
 
 ### What the installer takes on trust
 
 `get.sh` is fetched and run in one command. To read it before it runs, fetch it first: `curl -fsSLO` the URL, then
 `bash get.sh`.
 
-- **The scripts.** `get.sh`, and the `install.sh` and unit templates it takes from the release's tag, come from
-  this repository over HTTPS. They are trusted as the repository is.
-- **The image** is the one the release names, by digest, and has to be the repository owner's
-  (`ghcr.io/<owner>/basalt@sha256:...`). Where the GitHub CLI (`gh`) is installed and logged in, `get.sh` verifies
-  that this repository's release workflow built it; where it cannot, it says so and goes on.
+- **`get.sh`** is a file attached to the release, fetched over HTTPS. Piped into bash it is trusted as the
+  repository is: whoever can write to the repository can replace the files of a release. Downloaded first, that of
+  a gh- release can be verified ([above](#releases-and-their-provenance)). Everything else is named in it, so
+  nothing on the branch `main` takes part in an installation.
+- **`install.sh` and the unit templates** are attached to the same release, as `install.tar.gz`, and must have the
+  SHA-256 written into `get.sh`.
+- **The image** is written into `get.sh` by its digest (`ghcr.io/<owner>/basalt@sha256:...`). Where the GitHub CLI
+  (`gh`) is installed and logged in, `get.sh` verifies that this repository's release workflow built it; where it
+  cannot, it says so and goes on. The `get.sh` of a rel- pre-release has nothing to verify, and says that.
 - **The model pack.** The default pack is fetched at a fixed Hugging Face revision and must have the SHA-256
   written into `get.sh`. Another pack (`--model`) is checked against the SHA-256 Hugging Face records for it, which
   shows a damaged download, not a replaced file.
-- **Another repository.** `BASALT_PODMAN_REPO=OWNER/REPOSITORY` installs from a fork with releases of its own:
-  only one you trust.
+- **Another repository.** The `get.sh` of a fork's release installs the fork's files and images: run only one you
+  trust.
 
 ### Security status of the images
 
@@ -290,7 +305,7 @@ and by hand (`make ci-scan`).
 | CodeQL | the workflows and the Python scripts, with the security-extended queries | vulnerabilities in the code |
 | zizmor | the workflows | insecure GitHub Actions use |
 | Hadolint | `image/Containerfile` and the engine tests' two | Containerfile mistakes |
-| ShellCheck | `build.sh`, `get.sh`, `install.sh`, `release.sh` and the scripts in `test/` | shell mistakes |
+| ShellCheck | `build.sh`, `get.sh`, `install.sh`, `release.sh`, `.github/scripts/release-assets.sh` and the scripts in `test/` | shell mistakes |
 | Trivy, repository | every file | misconfigurations and secrets |
 | Trivy, images | the newest gh- and the newest rel- image, by digest; on the daily run and by hand | vulnerable packages, against that day's data |
 
@@ -308,7 +323,7 @@ and by hand (`make ci-scan`).
 
 | What | How it is pinned | How it is updated |
 | --- | --- | --- |
-| GitHub Actions | commit SHAs, the version in a comment beside each | Dependabot, weekly, all in one pull request; a new release waits 7 days first, so that a compromised one has time to be caught |
+| GitHub Actions | commit SHAs, the version in a comment beside each | Dependabot, weekly, all in one pull request; a new release waits 7 days first, so that a compromised one has time to be caught. The release workflow uses them from the next packaging version on, because a release runs the workflow of its own version |
 | Scanner and tool images (Hadolint, Trivy, Syft, yq) | digests, in the workflows | by hand |
 | zizmor | a version, in the code-scan workflow | by hand |
 | ShellCheck | not pinned: the runner's own in the workflow, the `stable` image for `make lint` | with the runner, and with the image |
@@ -350,10 +365,13 @@ and the version in the comment beside it, in a pull request.
 
 - **Least privilege.** Both workflows start with no permissions (`permissions: {}`); each job is given what it
   needs and no more. The scanning jobs read the code and upload their findings. The release job alone may write
-  to the repository and its package: the release and its tag, the image, the attestations. No job uses a secret
-  other than the token GitHub issues for the run.
+  to the repository and its package: the release and its tag, the image, the attestations. The daily run's one
+  job besides may start a workflow, and nothing else. No job uses a secret other than the token GitHub issues for
+  the run.
 - **Checkouts keep no credentials** (`persist-credentials: false`).
-- **The release job builds a tagged commit**, the one of the packaging version, whatever `main` holds since; its
-  own helper scripts come from the commit the workflow runs from.
+- **A release is made by a tagged commit**, the one of the packaging version, whatever `main` holds since: the
+  workflow runs from that tag, with its helper scripts, and refuses to publish from a branch
+  ([BUILD.md](BUILD.md#releasesh)). That keeps a release from being made of the wrong commit by mistake. It does
+  not stop somebody with write access, who can change the workflow on a branch or push a tag.
 - **Who can release.** The daily run releases without asking, and anyone with write access to the repository can
   start the workflow by hand. A protected environment with reviewers would require an approval for each release.

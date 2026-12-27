@@ -4,13 +4,20 @@
 # Basalt's release build uses (read from Basalt's release workflow at that tag). Then scanned (Trivy), described
 # (SPDX SBOM, Syft), pushed to ghcr.io/<owner>/basalt:<release tag>, attested (SLSA build provenance and the SBOM;
 # Sigstore-signed, in the public-good Rekor transparency log for a public repository, stored beside the image), released
-# on GitHub (the release creates the git tag on vX.Y.Z's commit), and :latest moved last.
+# on GitHub with all that an installation runs (get.sh, install.tar.gz, image.txt: .github/scripts/release-assets.sh;
+# the release creates the git tag on vX.Y.Z's commit), and :latest moved last.
 #
-#   schedule           daily: when Basalt has published a release that the newest vX.Y.Z has no gh- release for, make
-#                      it; otherwise do nothing
-#   workflow_dispatch  ./release.sh publish (a new vX.Y.Z: it creates and pushes the tag first) or dry-run; inputs
-#                      below. A dry run builds, scans and writes the SBOM, and publishes nothing; without a version
-#                      it builds the dispatched branch as it is.
+# A release is made from the tag of its packaging version and from nothing else: this file, the scripts it calls, what
+# it builds and what it attaches are all as vX.Y.Z has them, whatever main holds since. So the workflow is started on
+# that tag:
+#
+#   workflow_dispatch  on a tag vX.Y.Z (./release.sh publish; a new version: it creates and pushes the tag first): the
+#                      release. On a branch (./release.sh dry-run): a dry run only, which builds and scans the branch
+#                      as it is, writes the SBOM and the release's files, and publishes nothing
+#   schedule           daily, on main, because GitHub starts a schedule nowhere else. It only looks: when Basalt has
+#                      published a release that the newest vX.Y.Z has no gh- release for, it starts this workflow on
+#                      that version's tag and waits for it, so that a failure there is a failure here, which GitHub
+#                      reports to the maintainer
 #
 # A run that fails before the release leaves no gh- tag or release (at most an unreferenced ghcr.io image that a new run
 # overwrites; the vX.Y.Z tag release.sh pushed stays, as it should). One that fails moving :latest leaves a complete
@@ -25,18 +32,13 @@ on:
     - cron: "41 5 * * *"
   workflow_dispatch:
     inputs:
-      version:
-        description: "Packaging version vX.Y.Z (its tag must exist; release.sh publish creates it). Empty: the newest"
-        type: string
-        required: false
-        default: ""
       basalt_release:
         description: "Basalt release vA.B.C. Empty: Basalt's newest"
         type: string
         required: false
         default: ""
       dry_run:
-        description: "Build and scan only, publish nothing"
+        description: "Build and scan only, publish nothing (all that a branch can do)"
         type: boolean
         required: false
         default: false
@@ -48,9 +50,10 @@ defaults:
   run:
     shell: bash
 
-# One release at a time: two would otherwise race for :latest and the tag checks.
+# One release at a time: two would otherwise race for :latest and the tag checks. The daily run has a group of its own,
+# because it waits for the release it starts.
 concurrency:
-  group: release
+  group: ${{ github.event_name == 'schedule' && 'release-daily' || 'release' }}
   cancel-in-progress: false
 
 env:
@@ -77,6 +80,7 @@ jobs:
       tag: ${{ steps.plan.outputs.tag }}
       version: ${{ steps.plan.outputs.version }}
       version_commit: ${{ steps.plan.outputs.version_commit }}
+      main_commit: ${{ steps.plan.outputs.main_commit }}
       basalt_tag: ${{ steps.plan.outputs.basalt_tag }}
       basalt_commit: ${{ steps.plan.outputs.basalt_commit }}
       asset: ${{ steps.plan.outputs.asset }}
@@ -89,7 +93,6 @@ jobs:
         id: plan
         env:
           EVENT: ${{ github.event_name }}
-          VERSION_IN: ${{ inputs.version }}
           BASALT_IN: ${{ inputs.basalt_release }}
           DRY_RUN: ${{ inputs.dry_run == true }}
           GH_TOKEN: ${{ github.token }}
@@ -104,15 +107,15 @@ jobs:
               || fail "cannot list this repository's tags"
           versions=$(grep -E '^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$' <<< "$refs" | cut -d/ -f3 | sort -V || true)
           newest_version=$(tail -1 <<< "$versions")
-          if [ -n "$VERSION_IN" ]; then
-            [[ $VERSION_IN =~ $semver ]] || fail "version '$VERSION_IN' is not vX.Y.Z"
-            grep -qxF "$VERSION_IN" <<< "$versions" || fail "no tag $VERSION_IN (./release.sh publish creates it)"
-            version=$VERSION_IN
-          elif [ "$DRY_RUN" = true ]; then
-            version=            # a dry run without a version builds the dispatched branch as it is
-          else
+          if [ "$EVENT" = schedule ]; then
             version=$newest_version
             [ -n "$version" ] || skip "no packaging version yet: ./release.sh publish v0.1.0 makes the first release"
+          elif [[ $GITHUB_REF == refs/tags/* ]]; then
+            version=${GITHUB_REF#refs/tags/}
+            [[ $version =~ $semver ]] || fail "the tag $version is not a packaging version vX.Y.Z"
+          else
+            [ "$DRY_RUN" = true ] || fail "a release is made from the tag of its version (./release.sh publish), and $GITHUB_REF is none"
+            version=            # a dry run of a branch
           fi
 
           # The Basalt release: named, or Basalt's newest (GitHub's "latest": no drafts, no pre-releases).
@@ -162,21 +165,66 @@ jobs:
           # :latest and GitHub's "Latest" go to the newest version around Basalt's newest release only.
           latest=false
           if [ "$version" = "$newest_version" ] && [ "$basalt_tag" = "$(jq -r .tag_name <<< "$latest_rel")" ]; then latest=true; fi
-          if [ -n "$version" ]; then
+          main_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha) || fail "cannot resolve main"
+          version_commit=$GITHUB_SHA
+          if [ "$EVENT" = schedule ]; then
             version_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$version" --jq .sha) || fail "cannot resolve $version"
-          else
-            version_commit=$GITHUB_SHA
+            # The workflow of a version up to v0.5.2 would make a "Latest" without an installer.
+            gh api "repos/$GITHUB_REPOSITORY/contents/.github/scripts/release-assets.sh?ref=$version_commit" --silent \
+                || fail "$version cannot make a release that carries its installer: ./release.sh publish a newer version"
           fi
           if [ "$DRY_RUN" = true ]; then out publish false; else out publish true; fi
-          out skip false; out latest "$latest"; out tag "$tag"; out version "$version"; out version_commit "$version_commit"
+          out skip false; out latest "$latest"; out tag "$tag"; out version "$version"
+          out version_commit "$version_commit"; out main_commit "$main_commit"
           out basalt_tag "$basalt_tag"; out basalt_commit "$basalt_commit"; out asset "$asset"; out asset_digest "$digest"
           out cuda "$cuda"; out cuda_image "$cuda_image"; out python "$python"
           echo "${tag:-dry run of $GITHUB_SHA}: Basalt $basalt_tag ($basalt_commit, $asset $digest), CUDA $cuda ($cuda_image), Python $python; latest=$latest dry_run=$DRY_RUN"
 
+  start:
+    name: Start the release on its version's tag
+    needs: plan
+    if: github.event_name == 'schedule' && needs.plan.outputs.skip != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      actions: write           # start this workflow
+    steps:
+      - name: Start it, and wait for its end
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          VERSION_COMMIT: ${{ needs.plan.outputs.version_commit }}
+          BASALT_TAG: ${{ needs.plan.outputs.basalt_tag }}
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          # The run it starts: on the version's commit, and newer than every run before it.
+          newest() {
+            gh run list --workflow release.yml --event workflow_dispatch --commit "$VERSION_COMMIT" --limit 5 \
+              --json databaseId --jq '[.[].databaseId] | max // 0'
+          }
+          before=$(newest)
+          gh workflow run release.yml --ref "$VERSION" -f basalt_release="$BASALT_TAG"
+          run=$before
+          for _ in {1..20}; do
+            sleep 3
+            run=$(newest) || run=$before
+            [ "$run" -le "$before" ] || break
+          done
+          [ "$run" -gt "$before" ] || fail "started the release of $VERSION around Basalt $BASALT_TAG, but cannot find its run"
+          echo "::notice::$VERSION around Basalt $BASALT_TAG: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
+          conclusion=
+          until [ -n "$conclusion" ]; do
+            sleep 20
+            # A question that GitHub does not answer is asked again (gh then prints GitHub's error where the answer goes).
+            conclusion=$(gh api "repos/$GH_REPO/actions/runs/$run" --jq 'select(.status == "completed") | .conclusion') || conclusion=
+          done
+          [ "$conclusion" = success ] || fail "the release of $VERSION around Basalt $BASALT_TAG: $conclusion"
+
   release:
     name: Build, scan, publish and attest
     needs: plan
-    if: needs.plan.outputs.skip != 'true'
+    if: github.event_name != 'schedule' && needs.plan.outputs.skip != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
@@ -189,7 +237,6 @@ jobs:
       PUBLISH: ${{ needs.plan.outputs.publish }}
       TAG: ${{ needs.plan.outputs.tag }}
       VERSION: ${{ needs.plan.outputs.version }}
-      VERSION_COMMIT: ${{ needs.plan.outputs.version_commit }}
       BASALT_TAG: ${{ needs.plan.outputs.basalt_tag }}
       BASALT_COMMIT: ${{ needs.plan.outputs.basalt_commit }}
       ASSET: ${{ needs.plan.outputs.asset }}
@@ -198,17 +245,11 @@ jobs:
       CUDA_IMAGE: ${{ needs.plan.outputs.cuda_image }}
       PYTHON: ${{ needs.plan.outputs.python }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.plan.outputs.version_commit }}
-          persist-credentials: false
-
-      # The workflow's own scripts, from the commit this workflow runs from: the version built above may predate them.
+      # The commit this workflow runs from, which is the version's tag: one checkout for the build, the scripts below and
+      # the release's files.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
-          path: .ci
-          sparse-checkout: .github/scripts
           persist-credentials: false
 
       - name: Basalt's release archive
@@ -265,7 +306,7 @@ jobs:
           podman run --rm -v "$SCRATCH:/scan" "$TRIVY_IMAGE" convert --format sarif \
             --output /scan/trivy-image.sarif /scan/trivy-image.json
           cp "$SCRATCH/trivy-image.sarif" .
-          jq -r -f .ci/.github/scripts/fixable-findings.jq "$SCRATCH/trivy-image.json" > fixable.md
+          jq -r -f .github/scripts/fixable-findings.jq "$SCRATCH/trivy-image.json" > fixable.md
           { echo '### Trivy'; cat fixable.md; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: SBOM (Syft, SPDX JSON)
@@ -304,6 +345,25 @@ jobs:
         with:
           sarif_file: trivy-image.sarif
           category: release-image
+          # Under main, where the Security tab shows it, and not under the version's tag that this runs from.
+          ref: refs/heads/main
+          sha: ${{ needs.plan.outputs.main_commit }}
+
+      # What an installation runs, for this release and this image alone. A dry run has pushed no image: its files name
+      # the digest the image has on this runner, and are there to be looked at.
+      - name: The release's files (get.sh, install.tar.gz, image.txt)
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          [ -n "$DIGEST" ] || DIGEST=$(podman image inspect "$IMAGE:latest" --format '{{.Digest}}')
+          .github/scripts/release-assets.sh assets "$GITHUB_REPOSITORY" "${TAG:-gh-v0.0.0_basalt-$BASALT_TAG}" "$IMAGE@$DIGEST"
+          sha256sum assets/*
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.PUBLISH != 'true'
+        with:
+          name: release-files
+          path: assets
 
       - name: Attest build provenance
         if: env.PUBLISH == 'true'
@@ -313,6 +373,13 @@ jobs:
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
           create-storage-record: false
+
+      # get.sh names install.tar.gz and the image by their digests: with it, all that an installation runs is attested.
+      - name: Attest the release's files
+        if: env.PUBLISH == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: assets/*
 
       - name: Attest SBOM
         if: env.PUBLISH == 'true'
@@ -337,9 +404,8 @@ jobs:
           DISTROLESS_BASE: ${{ steps.facts.outputs.distroless_base }}
         run: |
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          echo "$IMAGE@$DIGEST" > image.txt
           cat > notes.md <<EOF
-          **The official Basalt ${BASALT_TAG}**, as Basalt released it, in a container image built and attested on GitHub. This is the kind of release that [\`get.sh\`](https://github.com/${GITHUB_REPOSITORY}#install) installs.
+          **The official Basalt ${BASALT_TAG}**, as Basalt released it, in a container image built and attested on GitHub. This is the kind of release that [the install command](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/README.md#install) installs.
 
           | At a glance | |
           | --- | --- |
@@ -349,14 +415,15 @@ jobs:
           | Python | ${PYTHON}, with the package versions Basalt pins |
           | The other kind | rel- pre-releases: the current commit on Basalt's main branch, compiled on a local host, with a newer Python and newer packages, not attested |
 
-          The gh- and rel- releases of one packaging version (here ${VERSION}) are tags on the same commit of this repository, so GitHub's "compare" shows no difference between them: they differ in the image, not in this repository's files. [What the two kinds are](https://github.com/${GITHUB_REPOSITORY}/blob/main/BUILD.md#releases).
+          The gh- and rel- releases of one packaging version (here ${VERSION}) are tags on the same commit of this repository, so GitHub's "compare" shows no difference between them: they differ in the image, not in this repository's files. [What the two kinds are](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/BUILD.md#releases).
 
           Basalt [${BASALT_TAG}](https://github.com/${BASALT_REPO}/releases/tag/${BASALT_TAG}) (\`${BASALT_VERSION}\`, commit [${BASALT_COMMIT:0:10}](https://github.com/${BASALT_REPO}/commit/${BASALT_COMMIT})), its official \`${ASSET}\` (\`${ASSET_DIGEST}\`) unchanged, packaged by [${VERSION}](https://github.com/${GITHUB_REPOSITORY}/tree/${VERSION}) with the CUDA ${CUDA} runtime libraries and Python ${PYTHON} that Basalt's release build uses, by [this workflow run](${run_url}).
 
           | | |
           | --- | --- |
           | Image | \`${IMAGE}:${TAG}\` = \`${IMAGE}@${DIGEST}\` (also in \`image.txt\`) |
-          | Attestations | SLSA build provenance and an SPDX SBOM (\`sbom.spdx.json\`, also attached) |
+          | Installer | \`get.sh\`, for this release alone; it fetches \`install.tar.gz\` (\`install.sh\` and the unit templates) from here |
+          | Attestations | SLSA build provenance of the image and of \`get.sh\`, \`install.tar.gz\` and \`image.txt\`; an SPDX SBOM of the image (\`sbom.spdx.json\`, also attached) |
           | Bases | runtime \`${DISTROLESS_IMAGE}@${DISTROLESS_BASE}\` (distroless: no shell, no package manager); CUDA libraries from \`${CUDA_IMAGE}@${CUDA_BASE}\`; build stages on \`${DEBIAN_IMAGE}@${DEBIAN_BASE}\` |
 
           ### Security at release time
@@ -367,15 +434,15 @@ jobs:
           vulnerability data, with all findings, fixable or not, in the repository's Security tab (code scanning,
           tool Trivy, category trivy-image-gh); the SBOM lists every package.
 
-          Install it with one command, model included ([README](https://github.com/${GITHUB_REPOSITORY}#install)):
-          \`curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/get.sh | BASALT_PODMAN_REPO=${GITHUB_REPOSITORY} bash -s -- --release ${TAG}\`.
-          Or on a host with this repository checked out: \`./release.sh install ${TAG}\` (verifies both
-          attestations, pulls this digest, switches the units to it with this release's install.sh). Verify by hand:
-          \`gh attestation verify oci://${IMAGE}@${DIGEST} --repo ${GITHUB_REPOSITORY}\`.
+          Install this release with one command, model included ([README](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/README.md#install)):
+          \`curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/get.sh | bash\`.
+          Verify the image by hand:
+          \`gh attestation verify oci://${IMAGE}@${DIGEST} --repo ${GITHUB_REPOSITORY}\`, and a downloaded \`get.sh\`:
+          \`gh attestation verify get.sh --repo ${GITHUB_REPOSITORY}\`.
           EOF
-          gh release create "$TAG" --target "$VERSION_COMMIT" --latest="$LATEST" \
+          gh release create "$TAG" --target "$GITHUB_SHA" --latest="$LATEST" \
             --title "Basalt ${BASALT_TAG}: the official release, attested (packaging ${VERSION})" \
-            --notes "$(cat notes.md)" --generate-notes sbom.spdx.json image.txt
+            --notes "$(cat notes.md)" --generate-notes sbom.spdx.json assets/get.sh assets/install.tar.gz assets/image.txt
 
       - name: Move latest
         # A registry-side copy of the attested manifest (skopeo, preinstalled on the runner): the same bytes, so the

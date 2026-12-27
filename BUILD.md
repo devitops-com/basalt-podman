@@ -16,7 +16,7 @@ distribution, `make`, and the releases with their CI. The other documents:
 
 | Path | What it is |
 | --- | --- |
-| `get.sh` | the installer a user runs ([README.md](README.md#install)) |
+| `get.sh` | the installer a user runs ([README.md](README.md#install)), as each release gets it made for itself ([The files of a release](#the-files-of-a-release)). The copy here installs nothing |
 | `install.sh`, `quadlet/` | writes the systemd units from the two templates in `quadlet/` ([install.sh](#installsh)) |
 | `build.sh`, `image/` | builds the image ([Build](#build)): the `Containerfile`, the health check the image carries (`basalt-health.py`) and the check the build runs in it (`image-check.py`) |
 | `release.sh` | makes a release, or installs one ([release.sh](#releasesh)) |
@@ -26,9 +26,9 @@ distribution, `make`, and the releases with their CI. The other documents:
 | `test/results/` | what the tests and benchmarks gave for the images of a packaging version |
 | `.github/`, `.hadolint.yaml`, `.trivyignore` | the two workflows, their helper scripts, Dependabot's configuration and the scanners' recorded exceptions ([CI and releases](#ci-and-releases)) |
 
-The four scripts stay at the top because their paths are fixed from outside: the install command names `get.sh` by
-its URL, `get.sh` and `release.sh install` take `install.sh` and `quadlet/` out of a release tag's archive, and the
-release workflow runs `./build.sh` in one. The guides stay there for the links that published releases hold to them.
+The four scripts and the guides stay at the top because their paths are fixed from outside: the pages of the releases
+up to v0.5.2 name the `get.sh` of `main` in their install command, and whoever runs that is told the present one;
+`release.sh` is what the documentation has people run; and published releases link to the guides.
 
 ## What is installed
 
@@ -89,9 +89,9 @@ usual text tools (`sed`, `grep`, `awk`, `find`), which every distribution here i
 | The installers' tests in guests | `virsh`, `virt-install`, `qemu-img`, `cloud-localds`, `jq`, `curl`, `ssh` with `scp` and `ssh-keygen`; against the stand-in `podman`, with the card `nvidia-smi` | libvirt with KVM, OVMF; an image to make the stand-in from, or with the card IOMMU: [below](#to-test-the-installers-in-guests) |
 | Lint | `podman` | network: [below](#to-lint-and-to-use-make) |
 | `release.sh publish`, `dry-run` | `git`, `gh` | a GitHub login that may push to `main` and start workflows |
-| `release.sh install` | `gh`, `podman`, `git`, `tar` | a GitHub login; what running the service needs |
+| `release.sh install` | `git`, `gh`, `podman` | a GitHub login; what running the service needs |
 | `release.sh local` | `git`, `gh`, `podman`, `jq`, `tar` | everything the build and both of Basalt's test suites need: [below](#to-release) |
-| `make` | GNU make 4, `bash`; `gh` for `ci-scan` | the programs of the workflow behind the target |
+| `make` | GNU make 4, `bash`; `gh` for `ci-scan`, `curl` for `get` | the programs of the workflow behind the target |
 
 ### To build the image
 
@@ -164,8 +164,8 @@ usual text tools (`sed`, `grep`, `awk`, `find`), which every distribution here i
 
 - **Lint** (`make lint`): `podman` and, on the first run, the network for the three scanner images. Trivy
   downloads its checks with every run.
-- **make:** GNU make 4 or newer (4.4.1 here), with `bash`. A target needs what the workflow behind it needs, and
-  `ci-scan` needs `gh`, logged in.
+- **make:** GNU make 4 or newer (4.4.1 here), with `bash`. A target needs what the workflow behind it needs,
+  `ci-scan` needs `gh`, logged in, and `get` needs `curl`.
 
 ### To release
 
@@ -190,7 +190,7 @@ document describes, and `make` adds nothing to it.
 | `build` | `./build.sh` |
 | `check` | `./install.sh --check` |
 | `install` | `./install.sh --image IMAGE --now OPTIONS` |
-| `get` | `./get.sh OPTIONS` |
+| `get` | the `get.sh` of the release `RELEASE`, fetched from GitHub and piped into `bash -s -- OPTIONS`, as README has it |
 | `start`, `stop`, `restart`, `status` | `systemctl --user <the same> basalt` |
 | `logs` | `journalctl --user -u basalt -f` |
 | `test` | `test-server`, then `test-engine` |
@@ -222,7 +222,7 @@ line (`make test IMAGE=ghcr.io/devitops-com/basalt:gh-v0.5.1_basalt-v0.9.0`):
 | `OPTIONS` | none | `install`, `get`: more options for the script |
 | `VERSION` | none, and required | `release-publish`, `release-local`: the packaging version, vX.Y.Z |
 | `BASALT_RELEASE` | Basalt's newest | `release-publish`, `release-dry-run`: `--basalt-release` |
-| `RELEASE` | `latest` | `release-install` |
+| `RELEASE` | `latest` | `get`, `release-install`: the release's tag |
 | `BRANCH` | `main` | `release-dry-run`, `ci-scan` |
 | `INSTALL`, `YES` | `no` | `yes` gives `release.sh` its `--install` and `--yes` |
 | `SHELLCHECK_IMAGE` | `docker.io/koalaman/shellcheck:stable` | `lint-shell` |
@@ -239,8 +239,10 @@ Three things differ from running the scripts by hand:
 ## install.sh
 
 `install.sh` writes the two Quadlet units into `~/.config/containers/systemd`, has systemd read them, and with
-`--now` starts the service. `get.sh` ends by running the `install.sh` of the release it installs, which it keeps
-in `~/.local/share/basalt-podman/<release>/` with the unit templates. From a checkout, with an image built here,
+`--now` starts the service. `get.sh` ends by running the `install.sh` of its release, which it keeps in
+`~/.local/share/basalt-podman/<release>/` with the unit templates: run that one to change an option of an
+installation made by `get.sh`. It installs its release's image where the one in a checkout installs the local
+build. From a checkout, with an image built here,
 on a machine that has a model folder and a key file already (a run of `get.sh` leaves both; `install.sh` makes
 neither):
 
@@ -258,7 +260,7 @@ options:
 
 | Option | Default | |
 | --- | --- | --- |
-| `--image REF` | `localhost/basalt:latest` | the image to run. The units name its image ID, so a rebuild changes nothing until `install.sh` runs again |
+| `--image REF` | `localhost/basalt:latest`; in a release's `install.sh`, the release's image | the image to run. The units name its image ID, so a rebuild changes nothing until `install.sh` runs again |
 | `--now` | | make the network again, check that it is internal, and start or restart the service, which waits for the model |
 | `--check` | | check the host and change nothing: podman 5.0.0 or newer with its Quadlet generator, the systemd user session, the user's subordinate IDs, SELinux's leave for containers to use devices |
 
@@ -267,7 +269,7 @@ the script prints the command.
 
 `install.sh` saves its options in `~/.config/basalt-podman/install.conf`, and a later run takes every option it is
 not given from there. So after a rebuild a plain `./install.sh --now` keeps the model folder, the published
-address, the host names and the API key. The image is not saved: each run takes `--image`, or the local build.
+address, the host names and the API key. The image is not saved: each run takes `--image`, or its default.
 These files, and the ones under `~/.local/share`, are under `XDG_CONFIG_HOME` and `XDG_DATA_HOME` where those
 are set.
 
@@ -371,7 +373,8 @@ for byte. [SECURITY.md](SECURITY.md#fixed-versions-but-no-identical-rebuild) say
 what that means for verifying a release; how fixes reach the image is [there as well](SECURITY.md#updates).
 
 `build.sh` can still build a Basalt before 0.8.0, from its `requirements.txt` and with the CUDA runtime beside
-cuBLAS. `get.sh` installs none, and the rest of this document describes Basalt 0.8.0 and later.
+cuBLAS. `get.sh` installs none (it asks Basalt's `doctor`, which came with 0.8.0), and the rest of this document
+describes Basalt 0.8.0 and later.
 
 ## Python
 
@@ -556,24 +559,27 @@ installers. It does not test Basalt or the NVIDIA driver. In each guest:
 4. the installed service is checked: it runs as the user; the model folder is read-only and the cache writable in
    the container, and what it writes is the user's own on the host; the device is there and may be opened; the
    container has no route out, while a container on podman's default network has one; the API wants the key;
-   linger is on; a killed server is restarted; the health check has its timer, passes, and fails for a server that
-   hangs; a second run of `get.sh` starts the service anew and keeps the key and the configuration, with a key
-   file that only its owner may read and with `*` for the host names; a pack without an image encoder, and a file
-   that is no pack, get a configuration without image input; a stop gets the time the server needs, and a
-   start waits for the model;
+   linger is on; a killed server is restarted; the health check has its timer, passes, and fails for a server
+   that hangs; a second run of `get.sh` starts the service anew and keeps the key and the configuration, with a
+   key file that only its owner may read and with `*` for the host names; the repository's own copy of `get.sh`
+   installs nothing, and a release's takes no `install.tar.gz` but its own; the `install.sh` it leaves behind
+   changes an option and stays with the release's image; that image has the release's tag; a pre-release installs
+   itself with a warning; a pack without an image encoder, and a file that is no pack, get a configuration
+   without image input; a stop gets the time the server needs, and a start waits for the model;
 5. the guest is rebooted, and the API has to answer again before the service's user has logged in; where SELinux
    is on, it must have refused the service nothing.
 
-`get.sh` runs unchanged in all of this. A `curl` put before the real one in the guest's `PATH` answers for the
-three things `get.sh` fetches from GitHub (the newest release's name, its `image.txt`, the tag's archive: the
-working tree's `install.sh` and unit templates) and for the pack on Hugging Face.
+What runs is a release's `get.sh`, made in the guest from the working tree by the same script that makes the files of
+a published release ([below](#the-files-of-a-release)), for a release that does not exist and whose image is the
+stand-in. A `curl` put before the real one in the guest's `PATH` answers for the one thing `get.sh` fetches from
+GitHub, its release's `install.tar.gz`, and for the pack on Hugging Face.
 
 **With the card** (`test/gpu.sh`). libvirt hands the host's GPU to one guest (PCI passthrough). Nothing on the host
 may use the card meanwhile, so the host's own Basalt is stopped first, and the script refuses while something
 computes on the card or the card drives a display. In the guest the NVIDIA driver comes from NVIDIA's installer
 and the toolkit from NVIDIA's repository (by best effort: these are not HOSTS.md's recipes), the model folder is a
-disk made from one on the host, and `get.sh` installs the newest release's own image, with the working tree's
-`install.sh`. Basalt's doctor has to pass, the model has to answer a question through the API, and after a reboot
+disk made from one on the host, and what installs the newest release's image is a `get.sh` made for it from the
+working tree. Basalt's doctor has to pass, the model has to answer a question through the API, and after a reboot
 it has to answer again without a login. With `--keep` the guest `bp-NAME-gpu` stays, and keeps the card until
 `test/vm.sh down NAME-gpu`.
 
@@ -624,8 +630,9 @@ Two GitHub Actions workflows run on GitHub's own runners:
   scanners, what they read and where their results go are in [SECURITY.md](SECURITY.md#code-scanning);
   `.github/scripts/shellcheck_sarif.py` turns ShellCheck's findings into the form GitHub takes. `make lint` runs
   the three scanners that need no GitHub here, before a push.
-- **Release** (`.github/workflows/release.yml`): makes gh- releases, below. `.github/scripts/fixable-findings.jq`
-  makes the table of fixable findings in the release notes, for this workflow and for `release.sh local` alike.
+- **Release** (`.github/workflows/release.yml`): makes gh- releases, below. Two scripts in `.github/scripts/` serve
+  this workflow and `release.sh local` alike: `fixable-findings.jq` makes the table of fixable findings in the
+  release notes, and `release-assets.sh` makes [the files of a release](#the-files-of-a-release).
 
 `.github/dependabot.yml`, the pins and how each is updated: [SECURITY.md](SECURITY.md#updates).
 
@@ -643,12 +650,33 @@ page therefore says first what it is, in its title and in an "At a glance" table
 | CUDA, Python | Basalt's release build's (13.0.2 and 3.12 at Basalt 0.10.0), read from Basalt's release workflow | 13.1.2 and 3.14.11 (this project's) |
 | Python packages | Basalt's exact pins (`uv.lock`) | each package Basalt lists, at its newest release at build time ([Python](#python)) |
 | Built | on GitHub's runners, by the release workflow | here, by `build.sh`; Basalt's server tests and engine tests run in the image before anything is published |
-| Published | `ghcr.io/<owner>/basalt:<tag>` and `latest` (the newest version around Basalt's newest release), attested; a GitHub release ("Latest") with the SBOM, the digest (`image.txt`) and the fixable findings; the git tag | `ghcr.io/<owner>/basalt:<tag>` (not attested, `latest` untouched); a GitHub pre-release with the SBOM, the digest and the fixable findings, scanned here; the git tag |
+| Published | `ghcr.io/<owner>/basalt:<tag>` and `latest` (the newest version around Basalt's newest release), attested; a GitHub release ("Latest") with [the files an installation runs](#the-files-of-a-release), the SBOM and the fixable findings; the git tag | `ghcr.io/<owner>/basalt:<tag>` (not attested, `latest` untouched); a GitHub pre-release with the same files, the SBOM and the fixable findings, scanned here; the git tag |
 | Started | daily (05:41 UTC) for each new Basalt release, by itself; `./release.sh publish` for a new vX.Y.Z | `./release.sh local`; again with the same commits for new security fixes: rebuild `-2`, `-3`, and so on |
 | For | the official Basalt release, as Basalt built it | keeping up with Basalt's main and with security fixes |
 
 What the two kinds mean for trust, the attestations and how to verify them:
 [SECURITY.md](SECURITY.md#releases-and-their-provenance).
+
+### The files of a release
+
+An installation runs the files attached to its release, and takes nothing from the repository: neither from `main`
+nor from a tag. `.github/scripts/release-assets.sh DIR OWNER/REPOSITORY TAG IMAGE@DIGEST` makes them out of the
+checkout it is in, for one release:
+
+| File | What it is |
+| --- | --- |
+| `get.sh` | the installer, for this release alone. Its repository, its tag, its image's digest and the SHA-256 of its `install.tar.gz` are written into the four lines that the copy in the repository leaves empty or at their default |
+| `install.tar.gz` | `install.sh` and the two unit templates. This `install.sh` has the release's image as its default and names the release's own `HOSTS.md` |
+| `image.txt` | the image by digest, for the daily scan and for whoever wants only that |
+
+- **`latest`:** `https://github.com/devitops-com/basalt-podman/releases/latest/download/get.sh` is GitHub's address
+  for the file in the release marked Latest. That mark goes to gh- releases only, so the address never leads to a
+  pre-release.
+- **Links:** what these scripts and the release notes link to in the documentation is the release's tag, so that a
+  reader gets the text that fits what is installed.
+- **A fork's releases** install the fork's images: the repository is written in like the rest.
+- **To try a change to `get.sh`,** run the [guest tests](#tests-on-the-supported-distributions). The copy in the
+  checkout stops and names the command that installs the newest release.
 
 ### Where to find the images
 
@@ -656,7 +684,7 @@ What the two kinds mean for trust, the attestations and how to verify them:
 | --- | --- | --- |
 | Image | `ghcr.io/devitops-com/basalt:gh-vX.Y.Z_basalt-vA.B.C`; `:latest` is the newest gh- | `ghcr.io/devitops-com/basalt:rel-vX.Y.Z_basalt-<commit>[-N]` |
 | Release page | [Releases](https://github.com/devitops-com/basalt-podman/releases): the release marked "Latest" and the others without a pre-release mark | [Releases](https://github.com/devitops-com/basalt-podman/releases): the pre-releases |
-| Run it | `./release.sh install latest` or `install <tag>` | `podman pull <image>@<digest>`, then `./install.sh --image <image>@<digest> --now` (the pre-release page has the command) |
+| Install it | the command on its page, which runs its `get.sh`; or `./release.sh install <tag>`, which verifies the attestations first | the command on its page, which runs its `get.sh` |
 
 Their findings at release time and today, and their SBOMs:
 [SECURITY.md](SECURITY.md#security-status-of-the-images).
@@ -666,50 +694,63 @@ Their findings at release time and today, and their SBOMs:
 ```sh
 ./release.sh publish v0.6.0              # new packaging version: tag main's HEAD, release it around Basalt's newest
 ./release.sh publish v0.6.0 --basalt-release v0.10.0 --install   # around a given Basalt release; then install it here
-./release.sh local v0.6.0                # rel-v0.6.0_basalt-<HEAD of ~/git/basalt>: build here, push, switch to it
+./release.sh local v0.6.0                # rel-v0.6.0_basalt-<HEAD of ~/git/basalt>: build here, publish, install it
 ./release.sh dry-run                     # the GitHub build and scans of main, around Basalt's newest; publishes nothing
-./release.sh install latest              # or a gh- tag: verify both attestations, pull by digest, switch the units
+./release.sh install latest              # or a gh- tag: verify the attestations, then run that release's get.sh
 ```
 
 | Command | Options | |
 | --- | --- | --- |
 | `publish vX.Y.Z` | `--basalt-release vA.B.C`, `--install`, `--yes` | a gh- release, by the release workflow; follows the run to the end (Ctrl-C stops the following, not the run), and with `--install` installs the release here |
 | `local vX.Y.Z` | `--yes` | a rel- release, built, tested and published from this machine; `BASALT_SRC` names the Basalt checkout. A release holds every model Basalt supports: with `BASALT_MODELS` set to fewer, the command stops |
-| `dry-run` | `--basalt-release vA.B.C`, `--branch NAME`, `--yes` | the build and the scans of a branch as pushed (default `main`) on GitHub; publishes nothing, and leaves the SBOM and the scan as the run's artifact `sbom-and-scan` |
-| `install [TAG \| latest]` | | verify a gh- release's image, pull it by digest, switch the units to it |
+| `dry-run` | `--basalt-release vA.B.C`, `--branch NAME`, `--yes` | the build and the scans of a branch as pushed (default `main`) on GitHub; publishes nothing, and leaves the SBOM and the scan as the run's artifact `sbom-and-scan` and the files an installation would run as `release-files` |
+| `install [TAG \| latest]` | | verify a gh- release, then install it with its own `get.sh` |
 
 `publish`, `local` and `dry-run` show what they will do and ask first; `--yes` answers. `--help` prints the
 usage.
 
 **The packaging version.** `publish` and `local` tag a new vX.Y.Z on main's HEAD (main clean, not behind
-`origin/main`, the version newer than every one so far) and push main with the tags. The commit has to carry the
-version's entry in [CHANGELOG.md](CHANGELOG.md), a line `## vX.Y.Z (date)` and what changed under it: neither
-command tags a new version without one. An existing vX.Y.Z is released as tagged; `local` then needs HEAD to be
-that commit, since it builds this checkout.
+`origin/main`, the version newer than every one so far). `local` pushes main with the tags. `publish` pushes the
+tag, and main only once the release is out: the install command in README.md is for the newest release, and must
+not change before there is one. The commit has to carry the version's entry in [CHANGELOG.md](CHANGELOG.md), a line
+`## vX.Y.Z (date)` and what changed under it: neither command tags a new version without one. An existing vX.Y.Z is
+released as tagged; `local` then needs HEAD to be that commit, since this checkout's `release.sh` makes the
+release. A version up to v0.5.2 is not released again: its commit has no installer for a release to carry.
 
-**The daily run** takes the newest vX.Y.Z and Basalt's newest release, and makes their gh- release if it does not
-exist yet (a Basalt release whose archive is not attached yet is tried again the next day). A gh- release builds
-the vX.Y.Z tag's commit, whatever main holds since, and takes a few minutes: nothing is compiled. The release and
-its git tag come after the push and both attestations, and `latest` moves last, so a run that fails leaves no gh-
-tag or release behind (a new vX.Y.Z tag that `release.sh` pushed stays). If only moving `latest` fails, the
-release is complete and `latest` stays on the previous one until the next release; the workflow's header has the
-command to move it by hand.
+**A release is made by its own version.** `publish` starts the release workflow on the tag vX.Y.Z and not on
+`main`, so the workflow itself, its scripts, the build and the attached files are all of that commit, and the
+attestation names the tag. What `main` holds since changes no release until it is tagged as a version. That goes
+for the workflow's own repairs and for its updated GitHub Actions too: they take effect with the next vX.Y.Z.
+Started on a branch, the workflow does a dry run and refuses anything else.
 
-**`local`** builds the Basalt checkout as it is: clean, and its HEAD pushed to the main of its origin on GitHub
-(GitHub serves other forks' and pull requests' commits under a repository's name too: the comparison with its main
-rules those out). Pull the fork's main from Basalt's first to release Basalt's newest commits. It always resolves
-Debian's fixes and the newest Python packages as of that moment, whatever the day's cache holds; the compile stays
-cached. Then, in the built image, it runs [Basalt's server tests](#the-servers-tests) and
-[its engine tests](#the-engines-tests), both halves, on this machine's card: the `basalt` service stops for the
-GPU-labelled half, about a quarter of an hour. Nothing is published unless the server's tests pass and every
-engine test that fails has been [analysed and found not critical](#the-engines-tests); the release notes name
-those tests and link to their analyses. Released again with the same two commits, to take fixes that came out
-since, it gets the next rebuild number: `rel-vX.Y.Z_basalt-<commit>-2`, `-3`, and so on.
+**The daily run** is the one thing that runs on `main`, because GitHub starts scheduled workflows nowhere else. It
+only looks: it takes the newest vX.Y.Z and Basalt's newest release, and if their gh- release does not exist yet it
+starts the workflow on that version's tag and waits for it, so that a failure there shows as a failure of the daily
+run (a Basalt release whose archive is not attached yet is tried again the next day). It fails, and starts nothing,
+while the newest version is v0.5.2 or older: that one's releases carry no installer. A gh- release takes a few
+minutes: nothing is compiled. The release and its git tag come after the push and the attestations, and `latest`
+moves last, so a run that fails leaves no gh- tag or release behind (a new vX.Y.Z tag that `release.sh` pushed
+stays). If only moving `latest` fails, the release is complete and `latest` stays on the previous one until the
+next release; the workflow's header has the command to move it by hand.
 
-**`install`** verifies both attestations of the release's digest with `gh attestation verify`, pulls that digest
-and runs the release's own `install.sh --image ghcr.io/<owner>/basalt@<digest> --now` with that release's unit
-templates. The saved install options stay; a later `./install.sh --now` goes back to the local
-`localhost/basalt:latest`. A rel- image is not installed this way: it has no attestation to verify.
+**`local`** builds, tests and packages with the files of the version's commit, in a work tree of its own that it
+removes afterwards: what changes in this checkout meanwhile stays out. It builds the Basalt checkout as it is:
+clean, and its HEAD pushed to the main of its origin on GitHub (GitHub serves other forks' and pull requests'
+commits under a repository's name too: the comparison with its main rules those out). Pull the fork's main from
+Basalt's first to release Basalt's newest commits. It always resolves Debian's fixes and the newest Python packages
+as of that moment, whatever the day's cache holds; the compile stays cached. Then, in the built image, it runs
+[Basalt's server tests](#the-servers-tests) and [its engine tests](#the-engines-tests), both halves, on this
+machine's card: the `basalt` service stops for the GPU-labelled half, about a quarter of an hour. Nothing is
+published unless the server's tests pass and every engine test that fails has been [analysed and found not
+critical](#the-engines-tests); the release notes name those tests and link to their analyses. Released again with
+the same two commits, to take fixes that came out since, it gets the next rebuild number:
+`rel-vX.Y.Z_basalt-<commit>-2`, `-3`, and so on.
+
+**`install`** downloads the release's `get.sh`, verifies with `gh attestation verify` that the release workflow
+made it and the image it names, and the image's SBOM, and runs it. The saved install options stay; a later
+`./install.sh --now` in the checkout goes back to the local `localhost/basalt:latest`. A rel- release is not
+installed this way, because it has no attestation to verify: its own `get.sh` installs it. `local` ends by running
+that one, so this machine gets the release as anybody else does.
 
 ### Operational notes
 

@@ -48,13 +48,14 @@ mounts.
 As the user the service is to run as (not root):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/devitops-com/basalt-podman/main/get.sh | bash
+curl -fsSL https://github.com/devitops-com/basalt-podman/releases/latest/download/get.sh | bash
 ```
 
-Nothing needs answering on the way. `get.sh`:
+Nothing needs answering on the way. This is the installer of the newest release, and it installs that release from
+the files attached to it. `get.sh`:
 
-1. takes the newest release of this repository, checks that this machine's podman and systemd can run its units,
-   and pulls its image by digest;
+1. fetches the release's `install.sh` and unit templates, checks that this machine's podman and systemd can run
+   the units, pulls the release's image by digest and tags it with the release's name;
 2. asks Basalt's own `doctor`, in that image, whether this machine can run it (the driver, a GPU that podman can hand
    to a container), and stops with its findings otherwise, before any large download;
 3. makes the model folder `~/.local/share/basalt`, downloads the model pack from Hugging Face into it (34 GB; an
@@ -64,10 +65,9 @@ Nothing needs answering on the way. `get.sh`:
 5. writes the systemd units, has systemd start the service at boot, and starts it: it is ready once the model is
    loaded.
 
-It installs the release marked **Latest** on the [releases page](https://github.com/devitops-com/basalt-podman/releases):
-Basalt's official release, in an image built and attested on GitHub. The pre-releases listed there are something else:
-builds of the current commit on Basalt's main branch, made on a local machine with newer Python packages and no
-attestation ([BUILD.md](BUILD.md#releases)); `get.sh` does not install those.
+The newest release is the one marked **Latest** on the
+[releases page](https://github.com/devitops-com/basalt-podman/releases): Basalt's official release, in an image built
+and attested on GitHub.
 
 What is there already stays: a model folder that has a `basalt_config.json` is left as it is, and a later run keeps the
 folder, the key and the other options of the install. Run the command again to move to a newer release (that restarts
@@ -76,7 +76,7 @@ the service).
 Options go after `bash -s --`; `--help` lists them all, and `--dry-run` says what would be done without doing it:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/devitops-com/basalt-podman/main/get.sh | bash -s -- --publish 127.0.0.1:8080
+curl -fsSL https://github.com/devitops-com/basalt-podman/releases/latest/download/get.sh | bash -s -- --publish 127.0.0.1:8080
 ```
 
 | Option | Default | |
@@ -90,7 +90,6 @@ curl -fsSL https://raw.githubusercontent.com/devitops-com/basalt-podman/main/get
 | `--no-api-key` | | no key: anyone who can reach the address can use the model |
 | `--allowed-host NAME` | this machine's names | a host name clients use for this machine (repeatable); only checked without a key |
 | `--cache-dir DIR` | `~/.cache/basalt` | Basalt's cache: logs, the conversation cache, token totals |
-| `--release TAG` | the newest | another release, `gh-vX.Y.Z_basalt-vA.B.C` (Basalt 0.8.0 or later) |
 | `--no-start` | | write the units and do not start the service |
 
 The folders under `~/.config` and `~/.local/share` are under `XDG_CONFIG_HOME` and `XDG_DATA_HOME` where those are
@@ -98,6 +97,26 @@ set.
 
 To read the script before it runs, fetch it first: `curl -fsSLO` the same URL, then `bash get.sh`. What it takes on
 trust, and how it checks the image and the model pack: [SECURITY.md](SECURITY.md#what-the-installer-takes-on-trust).
+
+### Another release
+
+Every release has a `get.sh` of its own, which installs that release and no other. Its page has the command, with the
+release's tag in the place of `latest`:
+
+```sh
+curl -fsSL https://github.com/devitops-com/basalt-podman/releases/download/<TAG>/get.sh | bash
+```
+
+That goes for the pre-releases on the releases page too. They are something else than the release marked Latest:
+builds of the current commit on Basalt's main branch, made on a local machine with newer Python packages and no
+attestation ([BUILD.md](BUILD.md#releases)). Their `get.sh` says so when it runs.
+
+The releases up to v0.5.2 have no installer attached, and the command on their pages names the `get.sh` of the
+branch `main`, which installs nothing. The `get.sh` of the tag v0.5.2 installs those that hold Basalt 0.8.0 or later:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/devitops-com/basalt-podman/v0.5.2/get.sh | bash -s -- --release gh-v0.5.2_basalt-v0.11.0
+```
 
 ## Use
 
@@ -145,7 +164,7 @@ systemctl --user stop basalt basalt-internal-network
 rm ~/.config/containers/systemd/basalt.container ~/.config/containers/systemd/basalt-internal.network
 systemctl --user daemon-reload
 podman network rm basalt-internal
-podman images ghcr.io/devitops-com/basalt       # then: podman rmi <IMAGE ID>
+podman images ghcr.io/devitops-com/basalt       # one for each release installed; then: podman rmi <IMAGE ID>
 ```
 
 What is left is data, to keep or to delete: the model folder (`~/.local/share/basalt`, 34 GB with the default

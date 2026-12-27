@@ -6,27 +6,30 @@
 #   refused-selinux  (as bpuser, where SELinux is on, before root has let containers use devices) get.sh stops,
 #             says what root has to do, and installs nothing
 #   refused   (as bpuser, before the guest has a CDI specification) get.sh stops, says why, and installs nothing
-#   install   (as bpuser) get.sh as its documentation has it run, piped into bash, with the working tree's install.sh
-#             and unit templates; then what the installed service has to be and do
+#   install   (as bpuser) get.sh as its documentation has it run, piped into bash; then what the installed service has
+#             to be and do
 #   boot      (as bpadmin, after a reboot, before bpuser has logged in) the service is up again by itself
 #   again     (as bpuser, after that) it still answers; and the versions this guest has, for the record
 # With the card (test/gpu.sh):
-#   gpu       (as bpuser) get.sh with the release's own image and the model folder at /srv/basalt; the model answers
+#   gpu       (as bpuser) get.sh with the newest release's image and the model folder at /srv/basalt; the model answers
 #   gpu-boot  (as bpadmin, after a reboot) the service is up again by itself, and the model answers
 #
-# get.sh fetches from github.com the newest release's name, that release's image.txt and the release tag's archive, out
-# of which it takes install.sh and the unit templates; and from huggingface.co the model pack. Here a `curl` placed
-# before the real one in PATH answers for them: the archive is this guest's copy of the working tree, and against the
-# stand-in the release is one that does not exist, its image is the stand-in, and the packs are small files made here,
-# with the sections get.sh asks Basalt about and no model in them. So get.sh itself runs unchanged, and nothing of it
-# is there for the test's sake. The shim writes down every address it is asked for, and refuses any at github.com or
-# ghcr.io that it does not answer itself: what is installed is what the test put there.
+# What runs here is a release's get.sh, made from this guest's copy of the working tree by the script that makes a
+# release's files (.github/scripts/release-assets.sh): for the newest release's tag and image with the card, and against
+# the stand-in for a release that does not exist, whose image is the stand-in. get.sh fetches its release's
+# install.tar.gz from github.com, and the model pack from huggingface.co. A `curl` placed before the real one in PATH
+# answers for the first with the file made here, and against the stand-in for the second too: the packs are small files
+# made here, with the sections get.sh asks Basalt about and no model in them. So nothing in get.sh is there for the
+# test's sake. The shim writes down every address it is asked for, and refuses any at github.com or ghcr.io that it does
+# not answer itself: what is installed is what the test put there.
 set -uo pipefail
 
 phase=${1:?a phase}
 family=${2:-}
 bp=/home/bpuser/bp
-release=gh-v0.0.0_basalt-v0.8.0                     # a name of the form get.sh asks for; no such release exists
+project=devitops-com/basalt-podman
+release=gh-v0.0.0_basalt-v0.8.0                     # a release's name, as the tags are; no such release exists,
+pre_release=rel-v0.0.0_basalt-00000000-2            # nor this pre-release
 pack='bp-test/Tiny-Standin/Tiny-Standin.basalt'     # nor this pack, which has an image encoder,
 text_pack='bp-test/Tiny-Standin/Text-Only.basalt'   # nor this one, which has none,
 odd_pack='bp-test/Tiny-Standin/No-Pack.basalt'      # nor this one, which is noise and no pack at all
@@ -64,7 +67,17 @@ wait_restart() {                                    # wait_restart COUNT SECONDS
     done
     return 1
 }
-get_sh() { PATH=$bp/shim:$PATH bash -s -- "$@" < "$bp/src/get.sh"; }      # as README has it: piped into bash
+get_sh_of() {                                       # get_sh_of TAG OPTION...: as README has it, piped into bash
+    local tag=$1
+    shift
+    PATH=$bp/shim:$PATH bash -s -- "$@" < "$bp/releases/$tag/get.sh"
+}
+get_sh() { get_sh_of "$release" "$@"; }
+
+# The files of a release TAG with IMAGE, made as the release workflow makes them.
+make_release() {                                    # make_release TAG IMAGE
+    "$bp/src/.github/scripts/release-assets.sh" "$bp/releases/$1" "$project" "$1" "$2" || fail "cannot make the files of the release $1"
+}
 
 # The packs the shim offers, made with Basalt's own writer in the stand-in image: a model's metadata and an empty
 # vocabulary, with and without the section that holds the image encoder; and a megabyte of noise.
@@ -90,13 +103,17 @@ with tempfile.NamedTemporaryFile() as file:
     done
 }
 
-# The shim. With `standin`, the release, its image and the pack are the test's own; with `release` they are the real
-# ones, and only the tag's archive is replaced by the working tree.
+# The shim. With `standin`, the release, its image and the packs are the test's own; with `release` the image is the
+# real one, and the working tree's files take the place of the ones attached to that release.
 shim() {
-    local mode=$1 image=${2:-}
+    local mode=$1 image=$2
     mkdir -p "$bp/shim"
     : > "$bp/shim/asked"
-    [ "$mode" != standin ] || packs "$image"
+    make_release "$release" "$image"
+    if [ "$mode" = standin ]; then
+        make_release "$pre_release" "$image"
+        packs "$image"
+    fi
     cat > "$bp/shim/curl" <<EOF
 #!/bin/bash
 real=$(command -v curl)
@@ -112,16 +129,12 @@ for argument in "\$@"; do
 done
 echo "\$url" >> '$bp/shim/asked'
 case \$url in
-    https://github.com/*/archive/refs/tags/*.tar.gz)
-        tag=\${url##*/}; tag=\${tag%.tar.gz}
-        exec tar -czf - -C '$bp/src' --transform "s,^,basalt-podman-\$tag/," install.sh quadlet ;;
+    https://github.com/$project/releases/download/*/install.tar.gz)
+        tag=\${url%/*}; tag=\${tag##*/}
+        exec cp "$bp/releases/\$tag/install.tar.gz" "\$out" ;;
 esac
 [ '$mode' = standin ] || exec "\$real" "\$@"
 case \$url in
-    https://github.com/*/releases/latest)
-        printf 'https://github.com/devitops-com/basalt-podman/releases/tag/%s' '$release' ;;
-    https://github.com/*/releases/download/$release/image.txt)
-        echo '$image' ;;
     https://huggingface.co/${pack%/*}/resolve/*/*.basalt)
         file='$bp/packs/'\${url##*/}
         if [ -n "\$head" ]; then
@@ -142,9 +155,9 @@ standin_image() {
     local digest
     podman image exists localhost/basalt-standin:test || podman load -q -i "$bp/standin.tar" > /dev/null \
         || { fail "podman load of the stand-in image"; return 1; }
-    podman tag localhost/basalt-standin:test ghcr.io/devitops-com/basalt:standin
-    digest=$(podman image inspect ghcr.io/devitops-com/basalt:standin --format '{{.Digest}}')
-    image=ghcr.io/devitops-com/basalt@$digest
+    podman tag localhost/basalt-standin:test "ghcr.io/${project%/*}/basalt:standin"
+    digest=$(podman image inspect "ghcr.io/${project%/*}/basalt:standin" --format '{{.Digest}}')
+    image=ghcr.io/${project%/*}/basalt@$digest
     podman image exists "$image" || { fail "the stand-in does not resolve as $image"; return 1; }
 }
 
@@ -167,6 +180,59 @@ refused_phase() {                                   # refused_phase WORDS WHAT: 
     fi
 }
 
+# An installation is made of its release's files and of nothing else: the repository's own get.sh installs nothing, a
+# release takes no other release's files, and what it leaves behind stays with the release's image and documents.
+release_phase() {                                   # release_phase LOG
+    local log=$1.release status unit=$HOME/.config/containers/systemd/basalt.container
+    local kept=$HOME/.local/share/basalt-podman/$release before after
+    before=$(cat "$unit" "$kept/install.sh" "$kept"/quadlet/* | sha256sum)
+
+    PATH=$bp/shim:$PATH bash -s -- --no-start < "$bp/src/get.sh" > "$log" 2>&1
+    status=$?
+    if [ "$status" -ne 0 ] && grep -q "https://github.com/$project/releases/latest/download/get.sh" "$log"; then
+        ok "the repository's own get.sh installs nothing, and names the newest release's"
+    else
+        show "$log"
+        fail "the repository's own get.sh: exit status $status"
+    fi
+    get_sh --release "$release" > "$log" 2>&1
+    status=$?
+    if [ "$status" -ne 0 ] && grep -q 'every release has a get.sh of its own' "$log"; then
+        ok "get.sh installs no other release than its own, and says how to get another"
+    else
+        show "$log"
+        fail "get.sh --release: exit status $status"
+    fi
+    # Another release's install.tar.gz in the place of its own: the same files, for another image's tag.
+    mv "$bp/releases/$release/install.tar.gz" "$bp/releases/own.tar.gz"
+    cp "$bp/releases/$pre_release/install.tar.gz" "$bp/releases/$release/"
+    get_sh --no-start > "$log" 2>&1
+    status=$?
+    mv "$bp/releases/own.tar.gz" "$bp/releases/$release/install.tar.gz"
+    after=$(cat "$unit" "$kept/install.sh" "$kept"/quadlet/* | sha256sum)
+    if [ "$status" -ne 0 ] && grep -q 'is not the one this get.sh was released with' "$log" && [ "$after" = "$before" ]; then
+        ok "an install.tar.gz that is not its release's is refused, and nothing is changed"
+    else
+        show "$log"
+        fail "a foreign install.tar.gz: exit status $status, unit and scripts $after (were $before)"
+    fi
+    # The install.sh it keeps, run by hand for another option: it stays with the release's image, without --image.
+    before=$(cat "$unit")
+    "$kept/install.sh" --publish 127.0.0.1:8081 > "$log" 2>&1
+    status=$?
+    after=$(cat "$unit")
+    if [ "$status" -eq 0 ] && [ "$after" != "$before" ] && [ "$after" = "${before//0.0.0.0:8080/127.0.0.1:8081}" ]; then
+        ok "the kept install.sh changes one option, and stays with the release's image"
+    else
+        show "$log"
+        fail "the kept install.sh: exit status $status, and in the unit: $(diff <(echo "$before") <(echo "$after"))"
+    fi
+    "$kept/install.sh" --publish 0.0.0.0:8080 > "$log" 2>&1
+    is "and changes it back (the unit as it was)" "$(sha256sum < "$unit")" "$(sha256sum <<< "$before")"
+    is "it names the documents of its release" \
+        "$(grep -c "^hosts_doc=https://github.com/$project/blob/$release/HOSTS.md\$" "$kept/install.sh")" 1
+}
+
 install_phase() {
     local log=$bp/get.log status key before started took report complaints control container answer other config warned
 
@@ -177,14 +243,18 @@ install_phase() {
     show "$log"
     is "get.sh installs and starts the service (exit status)" "$status" 0
     [ "$status" -eq 0 ] || return
-    is "it asked for the release, its image, its archive and the pack, and nothing else of them" \
-        "$(asked releases/latest) $(asked image.txt) $(asked archive/refs/tags) $(asked huggingface.co)" "1 1 1 2"
+    is "of GitHub it asked for its release's install.tar.gz and nothing else" \
+        "$(grep -v huggingface.co "$bp/shim/asked")" "https://github.com/$project/releases/download/$release/install.tar.gz"
+    is "of Hugging Face it asked for the pack and nothing else" "$(asked "/${pack##*/}\$") $(asked huggingface.co)" "2 2"
     is "the downloaded pack is the one offered" "$(sha256sum < "$HOME/.local/share/basalt/${pack##*/}")" "$(sha256sum < "$bp/packs/${pack##*/}")"
     holds "get.sh wrote a basalt_config.json for it" \
         grep -q '"model": "Tiny-Standin.basalt", "alias": "tiny"' "$HOME/.local/share/basalt/basalt_config.json"
     holds "with image input on: the pack has an image encoder" \
         grep -q '"vision": "dynamic"' "$HOME/.local/share/basalt/basalt_config.json"
 
+    is "the image has the release's tag" "$(podman image inspect "${image%@*}:$release" --format '{{.Id}}' 2>&1)" \
+        "$(podman image inspect "$image" --format '{{.Id}}')"
+    holds "and the unit's note names it by that" grep -q "^# image: $image = .*${image%@*}:$release" "$HOME/.config/containers/systemd/basalt.container"
     is "the user service is active" "$(systemctl --user is-active basalt.service)" active
     is "the start returned with the model loaded (/health on 127.0.0.1:8080)" "$(health | field loaded)" true
     report=$(health | field standin)
@@ -273,6 +343,7 @@ print("reached")' 2>&1 | tail -1)
     is "the host name \"*\" reaches the server as it is" "$(health | field standin.allowed_hosts)" '["*"]'
     is "the API takes the key from a file that only its owner may read" \
         "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $key" http://127.0.0.1:8080/v1/models)" 200
+    release_phase "$log"
     # A pack without an image encoder gets a config without image input: the server would not start with it. So does a
     # file Basalt cannot read, and there get.sh warns that it could not tell. Each goes into a model folder of its own;
     # the service keeps running meanwhile, and the last call puts its own model folder back into the units.
@@ -289,6 +360,16 @@ print("reached")' 2>&1 | tail -1)
         warned=$(grep -c 'WARNING: Basalt does not say whether' "$log.other")
         is "warnings that get.sh cannot tell (${other##*/})" "$warned" "$([ "$other" = "$odd_pack" ] && echo 1 || echo 0)"
     done
+    # A pre-release has a get.sh of its own, which installs that one and says that it is not attested.
+    get_sh_of "$pre_release" --no-start > "$log.other" 2>&1
+    status=$?
+    if [ "$status" -eq 0 ] && grep -q "$pre_release is a pre-release.*NOT attested" "$log.other" \
+        && [ -x "$HOME/.local/share/basalt-podman/$pre_release/install.sh" ] && podman image exists "${image%@*}:$pre_release"; then
+        ok "the get.sh of a pre-release installs that one, tags its image, and warns that it is not attested"
+    else
+        show "$log.other"
+        fail "the get.sh of a pre-release: exit status $status"
+    fi
     get_sh --no-start --model-dir "$HOME/.local/share/basalt" > "$log.other" 2>&1
     is "get.sh goes back to the first model folder (exit status)" "$?" 0
     # Where SELinux is on, podman labels the model folder with all that is in it: the home folder is refused, and
@@ -418,13 +499,19 @@ model_answers() {
 }
 
 gpu_phase() {
-    local log=$bp/get.log status
-    shim release
+    local log=$bp/get.log status image
+    release=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$project/releases/latest")
+    release=${release##*/}
+    image=$(curl -fsSL "https://github.com/$project/releases/download/$release/image.txt")
+    note "the newest release's image, and the working tree's files for it: $release, $image"
+    shim release "$image"
     get_sh --model-dir /srv/basalt > "$log" 2>&1
     status=$?
     show "$log"
     is "get.sh installs and starts the service (exit status)" "$status" 0
     [ "$status" -eq 0 ] || return
+    is "the image, pulled by digest, has the release's tag and no other name" \
+        "$(podman images --format '{{.Repository}}:{{.Tag}}' --filter "id=$(podman image inspect "$image" --format '{{.Id}}')")" "${image%@*}:$release"
     is "the user service is active" "$(systemctl --user is-active basalt.service)" active
     is "the start returned with the model loaded" "$(health | field loaded)" true
     model_answers

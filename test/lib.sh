@@ -49,12 +49,14 @@ run_recipe() {
     fi
 }
 
-# The working tree's installers into bpuser's home, and the guest's part of the test where both users can run it.
+# The working tree's installers into bpuser's home, with the script that makes a release's files of them, and the
+# guest's part of the test where both users can run it.
 copy_tree() {
     local name=$1
-    vm ssh "$name" bpuser 'mkdir -p ~/bp/src/quadlet'
+    vm ssh "$name" bpuser 'mkdir -p ~/bp/src/quadlet ~/bp/src/.github/scripts'
     vm scp "$name" bpuser "$here/guest.sh" bp/
     vm scp "$name" bpuser "$repo/get.sh" "$repo/install.sh" bp/src/
     vm scp "$name" bpuser "$repo"/quadlet/* bp/src/quadlet/
+    vm scp "$name" bpuser "$repo/.github/scripts/release-assets.sh" bp/src/.github/scripts/
     vm ssh "$name" bpadmin 'sudo install -m 0755 /home/bpuser/bp/guest.sh /usr/local/bin/bp-guest'
 }

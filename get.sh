@@ -1,35 +1,50 @@
 #!/bin/bash
 # get.sh: Basalt as a rootless Podman service in one command, without a checkout of this repository:
 #
-#   curl -fsSL https://raw.githubusercontent.com/devitops-com/basalt-podman/main/get.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/devitops-com/basalt-podman/main/get.sh | bash -s -- --help
+#   curl -fsSL https://github.com/devitops-com/basalt-podman/releases/latest/download/get.sh | bash
+#   curl -fsSL https://github.com/devitops-com/basalt-podman/releases/latest/download/get.sh | bash -s -- --help
 #
 # Or fetched first, to read before it runs: curl -fsSLO <that URL>, then bash get.sh. What it does, its options and
 # what it takes on trust: usage() below, which --help prints, and README.md.
 #
+# Every release has a get.sh of its own, which installs that release and nothing else. The one in the repository is
+# what they are made from (.github/scripts/release-assets.sh), and installs nothing.
+#
 # Nothing runs before the last line, which calls main inside braces: a download cut short, anywhere, runs nothing.
 set -euo pipefail
 
+# What this get.sh installs. release-assets.sh writes these four lines when a release is made: its repository, its tag,
+# its image by digest, and the SHA-256 of its install.tar.gz (install.sh and the unit templates).
+repo=devitops-com/basalt-podman
+release=
+image=
+install_sha256=
+
 usage() {
-    cat <<'EOF'
+    cat <<EOF
 get.sh: install Basalt as a rootless Podman service (a systemd user service), or move it to a newer release.
 
-  curl -fsSL https://raw.githubusercontent.com/devitops-com/basalt-podman/main/get.sh | bash
-  curl -fsSL https://raw.githubusercontent.com/devitops-com/basalt-podman/main/get.sh | bash -s -- [options]
+  curl -fsSL https://github.com/$repo/releases/latest/download/get.sh | bash
+  curl -fsSL https://github.com/$repo/releases/latest/download/get.sh | bash -s -- [options]
+
+Every release has a get.sh of its own, which installs that release. "latest" above is the newest: Basalt's official
+release, built on GitHub. Another one: https://github.com/$repo/releases/download/TAG/get.sh
+This one installs: ${release:-nothing (it is the copy in the repository, not one of a release)}
 
 What it does. Nothing needs answering on the way, and what is there already stays:
 
-  1. takes a release of basalt-podman (the newest: Basalt's official release, built on GitHub), fetches that
-     release's install.sh and unit templates from its tag, and has install.sh check this host (podman, systemd);
-  2. pulls the release's image by digest, and verifies that the release workflow built it (its build provenance
-     attestation) where the GitHub CLI, gh, is installed and logged in; it warns where it cannot;
+  1. fetches install.sh and the unit templates from its release (install.tar.gz), and has install.sh check this host
+     (podman, systemd);
+  2. pulls the release's image by digest, tags it with the release's name, and verifies that the release workflow
+     built it (its build provenance attestation) where the GitHub CLI, gh, is installed and logged in; it warns
+     where it cannot. A rel- pre-release, built on the maintainer's machine, has no attestation, and it says so;
   3. asks Basalt's own doctor, in that image, whether this machine can run it: the NVIDIA driver, a GPU that podman
      can hand to a container, cuBLAS. It stops with the doctor's findings otherwise, before any large download;
   4. makes the model folder, downloads the model pack from Hugging Face (resumable; checked against its SHA-256) and
      writes a basalt_config.json, with image input on where the model can read images. A folder that has a
      basalt_config.json is left as it is: models and config are yours;
   5. on a first install makes an API key; a later run keeps what is installed, the key or none;
-  6. runs the release's install.sh, which writes the Quadlet units, has systemd start the service at boot (linger)
+  6. runs that install.sh, which writes the Quadlet units, has systemd start the service at boot (linger)
      and (re)starts it, waiting for the model.
 
 Options. One not given keeps what the last install used (install.sh saves them), else the default:
@@ -47,21 +62,19 @@ Options. One not given keeps what the last install used (install.sh saves them),
   --no-api-key         no API key: anyone who can reach the address can use the model
   --allowed-host NAME  a host name clients use for this machine (repeatable); only checked without an API key
   --cache-dir DIR      Basalt's cache: logs, the conversation cache, token totals (default ~/.cache/basalt)
-  --release TAG        a release other than the newest: gh-vX.Y.Z_basalt-vA.B.C, with Basalt 0.8.0 or later
   --no-start           write the units and do not (re)start the service
-  --dry-run            say what would be done and change nothing (the release is looked up; nothing else is fetched)
+  --dry-run            say what would be done; nothing is fetched and nothing is changed
   -h, --help           this text
 
 Needs: Linux on x86-64 with systemd, podman 5.0.0 or newer, curl, tar, gzip and the coreutils, and an NVIDIA
 Blackwell GPU set up for podman's containers. HOSTS.md says how to get there on Debian, Ubuntu, RHEL and its
 rebuilds, Fedora, openSUSE and Arch Linux; the rest (the user's systemd setup) this script does.
 
-On trust. get.sh, install.sh and the unit templates come from the repository over HTTPS, and are trusted as get.sh
-itself is. The image is named by the release, by digest, and must be the repository owner's; its build provenance is
-verified with gh when that is possible. The default pack is fetched at a fixed Hugging Face revision and must have
-the SHA-256 written into this script; another pack is checked against the SHA-256 Hugging Face itself records for it,
-which shows a damaged download, not a replaced file. BASALT_PODMAN_REPO=OWNER/REPOSITORY installs from another
-repository (a fork with releases of its own): only one you trust.
+On trust. get.sh comes from its release over HTTPS, and is what you trust. All the rest it installs is named in it:
+install.tar.gz by its SHA-256, the image by its digest, whose build provenance is verified with gh when that is
+possible. The default pack is fetched at a fixed Hugging Face revision and must have the SHA-256 written into this
+script; another pack is checked against the SHA-256 Hugging Face itself records for it, which shows a damaged
+download, not a replaced file.
 EOF
 }
 
@@ -172,22 +185,19 @@ else:
 }
 
 main() {
-    local repo owner config_home data_home conf
-    repo=${BASALT_PODMAN_REPO:-devitops-com/basalt-podman}
-    [[ $repo =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die "BASALT_PODMAN_REPO '$repo' is not OWNER/REPOSITORY"
-    owner=${repo%%/*}
-    hosts_doc=https://github.com/$repo/blob/main/HOSTS.md      # not local: die's messages name it
+    local config_home data_home conf
+    docs=https://github.com/$repo/blob/${release:-main}      # not local: the messages of other functions name them
+    hosts_doc=$docs/HOSTS.md
     config_home=${XDG_CONFIG_HOME:-$HOME/.config}
     data_home=${XDG_DATA_HOME:-$HOME/.local/share}
     conf=$config_home/basalt-podman/install.conf
 
     # ---- options -----------------------------------------------------------------------------------------------------
-    local release='' model_dir='' pack=$default_pack max_context=65536 kv=nvfp4 key_file='' no_key='' start=1 dry_run=''
+    local model_dir='' pack=$default_pack max_context=65536 kv=nvfp4 key_file='' no_key='' start=1 dry_run=''
     local model_options='' pass=()                  # pass: install.sh's own options, handed on as given
     need() { [ $# -ge 2 ] || die "$1 needs a value"; }
     while [ $# -gt 0 ]; do
         case $1 in
-            --release) need "$@"; release=$2; shift 2 ;;
             --model-dir) need "$@"; model_dir=$2; shift 2 ;;
             --model) need "$@"; pack=$2; model_options+=" $1"; shift 2 ;;
             --max-context) need "$@"; max_context=$2; model_options+=" $1"; shift 2 ;;
@@ -198,11 +208,12 @@ main() {
             --no-start) start=''; shift ;;
             --dry-run) dry_run=1; shift ;;
             -h|--help) usage; exit 0 ;;
+            --release) die "there is no --release: every release has a get.sh of its own, https://github.com/$repo/releases/download/TAG/get.sh (up to v0.5.2 they have none: $docs/README.md#another-release)" ;;
             *) die "unknown option '$1' (--help)" ;;
         esac
     done
-    local tag_form='^gh-v[0-9]+\.[0-9]+\.[0-9]+_basalt-v[0-9]+\.[0-9]+\.[0-9]+$'
-    [ -z "$release" ] || [[ $release =~ $tag_form ]] || die "--release '$release' is not a release tag, gh-vX.Y.Z_basalt-vA.B.C"
+    [ -n "$release" ] \
+        || die "this is the repository's copy of get.sh, which installs nothing. The newest release's: curl -fsSL https://github.com/$repo/releases/latest/download/get.sh | bash"
     [[ $pack =~ ^([A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*)/([A-Za-z0-9][A-Za-z0-9._-]*\.basalt)$ ]] \
         || die "--model '$pack' is not OWNER/REPOSITORY/FILE.basalt"
     hf_repo=${BASH_REMATCH[1]}
@@ -226,7 +237,6 @@ main() {
         || die "podman ${BASH_REMATCH[0]} is too old: the units take podman 5.0.0 or newer ($hosts_doc#a-podman-older-than-500)"
     systemctl --user show-environment > /dev/null 2>&1 \
         || die "no systemd user session here (systemctl --user fails): log in as the user itself, not through su or sudo"
-    export USER=${USER:-$(id -un)}                  # the install.sh of an older release asks loginctl about $USER
 
     # The last install's options (install.sh saves them): its model folder stays unless another is named here.
     local saved_model_dir='' saved_key_file='' k v
@@ -252,31 +262,20 @@ main() {
     fi
     progress=(--progress-bar); [ -t 2 ] || progress=(-sS)       # a bar on a terminal, errors only in a log
 
-    # ---- 1. the release, its install.sh and unit templates -----------------------------------------------------------
-    local latest basalt_version image scripts config
-    if [ -z "$release" ]; then
-        latest=$(fetch -I -o /dev/null -w '%{url_effective}' "https://github.com/$repo/releases/latest") \
-            || die "cannot reach https://github.com/$repo/releases"
-        release=${latest##*/}
-        [[ $release =~ $tag_form ]] || die "$repo has no gh- release as its latest (found '$release'): name one with --release"
-    fi
-    basalt_version=${release##*_basalt-}
-    [ "$(printf '%s\n' v0.8.0 "$basalt_version" | sort -V | head -1)" = v0.8.0 ] \
-        || die "release $release holds Basalt $basalt_version: get.sh installs Basalt 0.8.0 and later (it asks Basalt's doctor)"
-    image=$(fetch "https://github.com/$repo/releases/download/$release/image.txt") \
-        || die "release $release of $repo has no image.txt"
-    # The repository owner's image, by digest: a release cannot name somebody else's.
-    if ! [[ $image =~ ^ghcr\.io/[a-z0-9._-]+/basalt@sha256:[0-9a-f]{64}$ ]] || [[ $image != "ghcr.io/${owner,,}/basalt@"* ]]; then
-        die "release $release names an unexpected image: $image (expected ghcr.io/${owner,,}/basalt@sha256:...)"
-    fi
+    # ---- 1. the release's install.sh and unit templates --------------------------------------------------------------
+    local basalt_version scripts config
+    basalt_version=${release##*_basalt-}            # vA.B.C, or in a rel- release Basalt's commit
+    basalt_version=${basalt_version%%-*}            # (without the number of a rebuild)
     say "release $release of $repo: Basalt $basalt_version, $image"
 
     scripts=$data_home/basalt-podman/$release       # kept: its install.sh changes an option of the install later
     config=$model_dir/basalt_config.json
     if [ -n "$dry_run" ]; then
+        local attested=', verify its build provenance if gh is installed and logged in'
+        [[ $release == gh-* ]] || attested=' (a pre-release: not attested)'
         say "dry run, nothing is changed. It would:"
-        echo "  fetch install.sh and the unit templates of $release into $scripts"
-        echo "  pull the image, verify its build provenance if gh is installed and logged in, ask its doctor about this machine"
+        echo "  fetch the release's install.sh and unit templates (install.tar.gz) into $scripts"
+        echo "  pull the image$attested, tag it ${image%@*}:$release, ask its doctor about this machine"
         if [ -f "$config" ]; then
             echo "  leave $model_dir as it is: it has a basalt_config.json"
         else
@@ -291,25 +290,19 @@ main() {
         exit 0
     fi
 
-    # The two things by name, out of the tag's archive (its one top folder is REPOSITORY-TAG), into a folder of their
-    # own that replaces the last fetch of this release whole.
+    # Into a folder of their own, which replaces the last fetch of this release whole.
     rm -rf "$scripts.new"
     mkdir -p "$scripts.new"
-    fetch "https://github.com/$repo/archive/refs/tags/$release.tar.gz" \
-        | tar -xz -C "$scripts.new" --strip-components=1 --no-same-owner \
-              "${repo##*/}-$release/install.sh" "${repo##*/}-$release/quadlet" \
-        || die "cannot fetch install.sh and the unit templates of $release"
-    if [ ! -f "$scripts.new/install.sh" ] || [ -L "$scripts.new/install.sh" ] || [ ! -f "$scripts.new/quadlet/basalt.container.in" ]; then
-        die "release $release has no install.sh with its unit templates"
-    fi
-    chmod 0755 "$scripts.new/install.sh"
+    fetch -o "$scripts.new/install.tar.gz" "https://github.com/$repo/releases/download/$release/install.tar.gz" \
+        || die "cannot fetch install.tar.gz of the release $release"
+    [ "$(sha256sum "$scripts.new/install.tar.gz" | cut -d' ' -f1)" = "$install_sha256" ] \
+        || die "the install.tar.gz of the release $release is not the one this get.sh was released with: nothing is installed"
+    tar -xzf "$scripts.new/install.tar.gz" -C "$scripts.new" --no-same-owner || die "cannot unpack install.tar.gz"
+    rm "$scripts.new/install.tar.gz"
     rm -rf "$scripts"
     mv "$scripts.new" "$scripts"
-    # The host, before anything large is downloaded: install.sh knows what its units need of podman and systemd. (A
-    # release from before it had this check installs without it.)
-    if grep -q -- '--check)' "$scripts/install.sh"; then
-        "$scripts/install.sh" --check < /dev/null || die "this host cannot run the service yet (the line above says why): nothing is installed"
-    fi
+    # The host, before anything large is downloaded: install.sh knows what its units need of podman and systemd.
+    "$scripts/install.sh" --check < /dev/null || die "this host cannot run the service yet (the line above says why): nothing is installed"
 
     # ---- 2. the image ------------------------------------------------------------------------------------------------
     if podman image exists "$image"; then
@@ -318,15 +311,23 @@ main() {
         say "pulling the image (about 1 GB)"
         podman pull "$image" > /dev/null < /dev/null || die "cannot pull $image"
     fi
+    # An image pulled by digest has no tag: it gets the release's, so that podman lists it as what it is. The name it
+    # was pulled by goes, or `podman rmi ID` would refuse an image of two names; podman finds it by digest all the same.
+    podman tag "$image" "${image%@*}:$release" || die "cannot tag the image as ${image%@*}:$release"
+    podman untag "$image" "$image" 2> /dev/null || true         # (an image from an earlier run has that name no more)
     local verdict
-    if command -v gh > /dev/null && gh attestation --help > /dev/null 2>&1 && gh auth status > /dev/null 2>&1; then
+    if [[ $release != gh-* ]]; then
+        echo "get.sh: WARNING: $release is a pre-release, built on the maintainer's machine and NOT attested:" >&2
+        echo "get.sh:          nothing proves what its image was made from. The newest attested release is the one that" >&2
+        echo "get.sh:          https://github.com/$repo/releases/latest/download/get.sh installs." >&2
+    elif command -v gh > /dev/null && gh attestation --help > /dev/null 2>&1 && gh auth status > /dev/null 2>&1; then
         verdict=$(gh attestation verify "oci://$image" --repo "$repo" \
                       --signer-workflow "$repo/.github/workflows/release.yml" 2>&1 < /dev/null) \
             || { printf '%s\n' "$verdict" >&2; die "the build provenance of $image does not verify: nothing is installed"; }
         say "verified: $repo's release workflow built this image (its build provenance attestation)"
     else
         echo "get.sh: WARNING: the image's build provenance is NOT verified here: that takes the GitHub CLI (gh), logged in." >&2
-        echo "get.sh:          It is the image the release names, by digest, fetched over HTTPS. To verify it:" >&2
+        echo "get.sh:          It is the image this get.sh names, by digest. To verify it:" >&2
         echo "get.sh:          gh attestation verify oci://$image --repo $repo" >&2
     fi
 
@@ -380,7 +381,7 @@ main() {
             *)
                 echo "get.sh: WARNING: Basalt does not say whether $pack_file reads images: image input stays off." >&2
                 echo "get.sh:          (${reads_images:-no answer})" >&2
-                echo "get.sh:          To switch it on: https://github.com/$repo/blob/main/CLIENTS.md#images" >&2 ;;
+                echo "get.sh:          To switch it on: $docs/CLIENTS.md#images" >&2 ;;
         esac
         tmp_config=$(mktemp "$model_dir/.basalt_config.XXXXXX")
         unfinished=$tmp_config                      # not local: the trap runs after main has returned or exited
@@ -443,7 +444,8 @@ EOF
     "$scripts/install.sh" --image "$image" --model-dir "$model_dir" "${pass[@]}" "${key_args[@]}" ${start:+--now} < /dev/null
     say "done: the user service 'basalt' (systemctl --user status basalt; journalctl --user -u basalt -f for its console)."
     echo "  The API is plain HTTP: the key and every prompt cross the network unencrypted (this machine only: --publish 127.0.0.1:8080)."
-    echo "  Another option later: $scripts/install.sh (it keeps what is installed). A newer release: this command again."
+    echo "  Another option later: $scripts/install.sh OPTION --now (it keeps the rest)."
+    echo "  A newer release later: curl -fsSL https://github.com/$repo/releases/latest/download/get.sh | bash"
 }
 
 { main "$@"; }

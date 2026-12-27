@@ -7,8 +7,8 @@
 # In each guest, which test/vm.sh makes from the release's cloud image and takes away again (--keep leaves it):
 #   1. bpadmin runs the recipe HOSTS.md gives for the release's family, as it is written there (the block after
 #      `<!-- recipe: FAMILY -->`); a family without one there has its own in test/recipes/FAMILY.sh;
-#   2. bpuser, who has no sudo, runs get.sh as a user would (test/guest.sh says how it gets the working tree's
-#      install.sh and the stand-in image without a release on GitHub): it has to stop, the GPU not being set up;
+#   2. bpuser, who has no sudo, runs a release's get.sh as a user would (test/guest.sh says how the working tree
+#      becomes a release, with the stand-in image, without one on GitHub): it has to stop, the GPU not being set up;
 #   3. bpadmin writes the stand-in for the GPU setup: a CDI specification that names nvidia.com/gpu=all as the NVIDIA
 #      Container Toolkit's does, and hands the container a variable and a device node in place of the card;
 #   4. bpuser runs get.sh again, and the checks of test/guest.sh on the installed service follow;

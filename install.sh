@@ -3,7 +3,8 @@
 #
 # Options not given are taken from the last install (saved in ~/.config/basalt-podman/install.conf), else from the
 # defaults below, so a plain `./install.sh --now` after a rebuild keeps the model folder, the published address, the
-# host names and the API key. The image is not saved: it is --image's, else the local build's.
+# host names and the API key. The image is not saved: it is --image's, else the local build's, and in the install.sh
+# of a release (its install.tar.gz) the release's own.
 #
 #   --model-dir DIR      models and basalt_config.json, mounted read-only (default ~/.local/share/basalt; get.sh
 #                        makes the folder, with a model and a basalt_config.json, where there is none)
@@ -14,8 +15,8 @@
 #                        Basalt's Host check, names must be listed, and with a key the check is off.
 #   --api-key-file FILE  require the key on FILE's first line (mounted read-only) on /v1/*, /metrics and /api/*
 #   --no-api-key         remove the saved API key: the API is then open to anyone who can reach it
-#   --image REF          the image to run (default: localhost/basalt:latest). The units name its image ID, so a later
-#                        rebuild changes nothing until install.sh runs again.
+#   --image REF          the image to run (default: localhost/basalt:latest, or the release's). The units name its image
+#                        ID, so a later rebuild changes nothing until install.sh runs again.
 #   --now                (re)create the networks, check that the server's network is internal, (re)start the services
 #   --check              check that this host can run the units, and install nothing: get.sh asks this before it
 #                        downloads an image or a model
@@ -31,7 +32,9 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 die() { echo "install.sh: $*" >&2; exit 1; }
 conf=${XDG_CONFIG_HOME:-$HOME/.config}/basalt-podman/install.conf
+# In a release's install.sh these two are the release's own: .github/scripts/release-assets.sh writes them.
 hosts_doc=https://github.com/devitops-com/basalt-podman/blob/main/HOSTS.md
+default_image=localhost/basalt:latest
 
 # Defaults, then the last install's options, then this command line.
 model_dir=${XDG_DATA_HOME:-$HOME/.local/share}/basalt
@@ -47,7 +50,7 @@ if [ -f "$conf" ]; then
         esac
     done < "$conf"
 fi
-image_ref=localhost/basalt:latest
+image_ref=$default_image
 cli_hosts=()
 now=0
 check=''
@@ -157,7 +160,7 @@ key_label=''
 [ -z "$key_file" ] || key_label=$(label_option "$key_file" "API key file")
 
 # The image: pinned by ID, so the units keep running this build whatever its tags point to later.
-podman image exists "$image_ref" || die "image $image_ref missing: run ./build.sh first (or podman pull it)"
+podman image exists "$image_ref" || die "image $image_ref missing: podman pull it, or build it with ./build.sh in a checkout"
 image_id=$(podman image inspect "$image_ref" --format '{{.Id}}')
 image_tags=$(podman image inspect "$image_ref" --format '{{range .RepoTags}}{{.}} {{end}}')
 

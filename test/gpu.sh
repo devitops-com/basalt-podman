@@ -23,7 +23,8 @@
 #
 # In the guest: bpadmin runs HOSTS.md's podman recipe, then test/gpu-guest.sh (the NVIDIA driver, the NVIDIA Container
 # Toolkit and the CDI specification, by best effort: these are not HOSTS.md's to give), and mounts the model folder
-# at /srv/basalt; bpuser runs get.sh, which pulls the newest release's image, and the model has to answer a question;
+# at /srv/basalt; bpuser runs get.sh, made here from the working tree for the newest release's image, which it pulls,
+# and the model has to answer a question;
 # the guest is rebooted, and the model has to answer again before its user has logged in.
 set -uo pipefail
 

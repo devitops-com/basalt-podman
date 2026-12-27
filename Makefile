@@ -32,7 +32,7 @@ OPTIONS ?=
 VERSION ?=
 # release-publish, release-dry-run: the Basalt release to build around, vA.B.C; without it Basalt's newest.
 BASALT_RELEASE ?=
-# release-install: the gh- release to install, or latest.
+# get, release-install: the release to install, or latest.
 RELEASE ?= latest
 # release-dry-run, ci-scan: the branch, as pushed.
 BRANCH ?= main
@@ -57,7 +57,7 @@ export BASALT_SRC BASALT_MODELS STOP_SERVICE MODEL_DIR
 unexport IMAGE
 
 # What the code-scan workflow lints, with the scanner images it pins.
-scripts        := build.sh get.sh install.sh release.sh $(wildcard test/*.sh test/engine/*.sh test/recipes/*.sh)
+scripts        := build.sh get.sh install.sh release.sh $(wildcard .github/scripts/*.sh test/*.sh test/engine/*.sh test/recipes/*.sh)
 containerfiles := image/Containerfile test/engine/Containerfile test/engine/Containerfile.build
 hadolint_image := $(shell sed -n 's/^  HADOLINT_IMAGE: //p' .github/workflows/code-scan.yml)
 trivy_image    := $(shell sed -n 's/^  TRIVY_IMAGE: //p' .github/workflows/code-scan.yml)
@@ -90,9 +90,9 @@ check: ## can this host run the service? Installs nothing (install.sh --check)
 install: ## switch the service to IMAGE, keeping the last install's options (install.sh)
 #: [IMAGE] [OPTIONS="<options of install.sh>"]
 	./install.sh --image "$(IMAGE)" --now $(OPTIONS)
-get: ## the installer as a user runs it: newest release, model, units (get.sh)
-#: [OPTIONS="<options of get.sh>"]
-	./get.sh $(OPTIONS)
+get: ## the installer as a user runs it: the get.sh of RELEASE, from GitHub (nothing of this checkout)
+#: [RELEASE] [OPTIONS="<options of get.sh>"]
+	curl -fsSL https://github.com/devitops-com/basalt-podman/releases/$(if $(filter latest,$(RELEASE)),latest/download,download/$(RELEASE))/get.sh | bash -s -- $(OPTIONS)
 start stop restart: ## start, stop or restart the service
 	systemctl --user $@ basalt
 status: ## the state of the service
@@ -170,7 +170,7 @@ release-local: ## a rel- pre-release of VERSION: Basalt's HEAD built and tested 
 release-dry-run: ## GitHub's build and scans of BRANCH as pushed; publishes nothing
 #: [BRANCH] [BASALT_RELEASE=<vA.B.C>] [YES]
 	./release.sh dry-run --branch "$(BRANCH)" $(around) $(yes)
-release-install: ## verify the gh- release RELEASE by its attestations, pull it, switch the service to it
+release-install: ## verify the gh- release RELEASE by its attestations, then install it with its own get.sh
 #: [RELEASE]
 	./release.sh install $(RELEASE)
 ci-scan: ## start the code-scan workflow on GitHub, for BRANCH as pushed

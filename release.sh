@@ -5,10 +5,12 @@
 #   ./release.sh publish vX.Y.Z [--basalt-release vA.B.C] [--install] [--yes]
 #       gh-vX.Y.Z_basalt-vA.B.C, built on GitHub from Basalt's official release archive (default: Basalt's newest
 #       release) by .github/workflows/release.yml: scanned, attested, pushed to ghcr.io/<owner>/basalt, released on
-#       GitHub. A new vX.Y.Z (newer than every one so far) is tagged on main's HEAD and pushed first; an existing one
-#       is released as tagged. Follows the run to the end (Ctrl-C stops the following, not the run); --install then
-#       installs the release here. The same workflow runs daily and releases the newest vX.Y.Z around each new Basalt
-#       release by itself.
+#       GitHub with the files an installation runs. A new vX.Y.Z (newer than every one so far) is tagged on main's HEAD
+#       and the tag pushed first; an existing one is released as tagged. The workflow is started on that tag, so that
+#       the release is made by and of that version alone, whatever main holds. Follows the run to the end (Ctrl-C
+#       stops the following, not the run), and pushes main then, so that the documents on GitHub never describe a
+#       version whose release is not out; --install then installs the release here. The same workflow looks daily, and
+#       releases the newest vX.Y.Z around each new Basalt release by itself.
 #   ./release.sh local vX.Y.Z [--yes]
 #       rel-vX.Y.Z_basalt-<commit>, compiled here by build.sh from the Basalt checkout's HEAD ($BASALT_SRC, default
 #       ~/git/basalt: a clone of a Basalt fork; clean, and pushed to the main of its origin on GitHub), tested (Basalt's
@@ -19,16 +21,17 @@
 #       lists at its newest release as of now (a fresh refresh, whatever the day's cache holds; from Basalt 0.8.0 on
 #       with its uv.lock resolved again for them, which the image carries in place of Basalt's); pushed to
 #       ghcr.io/<owner>/basalt (not attested, :latest untouched), tagged in git (vX.Y.Z too when
-#       new) with the tags pushed, and the local units switched to it. A new vX.Y.Z is tagged on main's HEAD; an
+#       new) with the tags pushed, and installed here from its release. A new vX.Y.Z is tagged on main's HEAD; an
 #       existing one needs HEAD to be that commit. rel- releases keep up with Basalt's main and with security fixes:
 #       released again with the same two commits (to take new fixes), the tag gets a rebuild number, -2, -3, ...
-#       Also a GitHub pre-release (so "Latest" stays on gh-) with the image's digest, its SBOM and its fixable
-#       findings (Syft and Trivy, run here with the release workflow's pinned images).
+#       Also a GitHub pre-release (so "Latest" stays on gh-) with the files an installation runs, the image's digest,
+#       its SBOM and its fixable findings (Syft and Trivy, run here with the release workflow's pinned images).
 #   ./release.sh dry-run [--basalt-release vA.B.C] [--branch NAME] [--yes]
 #       The GitHub build and scans of a branch as pushed (default main), around a Basalt release; publishes nothing.
 #   ./release.sh install [gh-vX.Y.Z_basalt-vA.B.C | latest]
-#       Verify a gh- release's image (build provenance and SBOM attestations, by digest), pull it and switch the units
-#       to it with that release's own install.sh and unit templates, keeping the saved install options.
+#       Verify a gh- release (the build provenance of its get.sh and of the image that names, and the image's SBOM
+#       attestation), then run that get.sh, which pulls the image and switches the units to it, keeping the saved
+#       install options. Nothing of this checkout is installed.
 #
 # Needs git and gh (logged in; allowed to push to main, to run workflows and, for local, to write packages:
 # gh auth refresh -s write:packages), and podman for local and install.
@@ -44,6 +47,8 @@ die() { echo "release.sh: $*" >&2; exit 1; }
 # One EXIT trap for everything a command leaves behind: temporary directories and a ghcr.io login made for one push.
 tmp='' scan_dir='' logout_ghcr=''
 cleanup() {
+    cd "$here" || true                              # local works in a folder that goes now
+    [ ! -d "${scan_dir:-}/version" ] || git -C "$here" worktree remove --force "$scan_dir/version" || true
     rm -rf "${tmp:-}" "${scan_dir:-}"
     [ -z "$logout_ghcr" ] || podman logout ghcr.io > /dev/null 2>&1 || true
 }
@@ -63,16 +68,24 @@ confirm() {
     [[ $answer =~ ^[Yy] ]] || die "stopped, nothing done"
 }
 
-# ---- install: verify, pull and switch to a gh- release ---------------------------------------------------------------
+# ---- install: a release, from its own files ---------------------------------------------------------------------------
+# A release's get.sh as attached to it, into $tmp: it names the image and everything else that it installs.
+fetch_get_sh() {
+    tmp=$(mktemp -d)                                # global: the EXIT trap removes it
+    gh release download "$1" -R "$gh_repo" --pattern get.sh -D "$tmp" \
+        || die "the release $1 has no get.sh (the releases up to v0.5.2 have none: README.md, \"Another release\")"
+}
 install_release() {
     local tag=$1 ref
     command -v podman > /dev/null || die "install needs podman"
     if [ "$tag" = latest ]; then
         tag=$(gh release view -R "$gh_repo" --json tagName --jq .tagName) || die "no release yet"
     fi
-    ref=$(gh release download "$tag" -R "$gh_repo" --pattern image.txt --output -) \
-        || die "release $tag has no image.txt (not a gh- release of the release workflow?)"
-    [[ $ref =~ ^ghcr\.io/[a-z0-9._-]+/basalt@sha256:[0-9a-f]{64}$ ]] || die "release $tag names an unexpected image: $ref"
+    fetch_get_sh "$tag"
+    gh attestation verify "$tmp/get.sh" --repo "$gh_repo" --signer-workflow "$gh_repo/.github/workflows/$workflow" \
+        || die "the build provenance of the release's get.sh does not verify: nothing is installed"
+    ref=$(sed -n 's/^image=//p' "$tmp/get.sh")      # the image it will install: the one to verify
+    [[ $ref =~ ^ghcr\.io/[a-z0-9._-]+/basalt@sha256:[0-9a-f]{64}$ ]] || die "the get.sh of $tag names an unexpected image: $ref"
     echo "release $tag: $ref"
     local private_hint="a private package needs a login: make it public in its package settings on GitHub, or run
   gh auth refresh -s read:packages && gh auth token | podman login ghcr.io -u \"\$(gh api user --jq .login)\" --password-stdin"
@@ -80,20 +93,14 @@ install_release() {
         || die "the build provenance of $ref does not verify ($private_hint)"
     gh attestation verify "oci://$ref" --repo "$gh_repo" --predicate-type https://spdx.dev/Document/v2.3 \
         || die "the SBOM attestation of $ref does not verify"
-    podman pull "$ref" || die "cannot pull $ref ($private_hint)"
-    # The units must match the image (its flags, health check, paths): render them with the release's own install.sh
-    # and templates, whatever this checkout holds.
-    git fetch --quiet origin "refs/tags/$tag:refs/tags/$tag" || die "cannot fetch the tag $tag"
-    tmp=$(mktemp -d)                                # global: the EXIT trap removes it
-    git archive "$tag" install.sh quadlet | tar -x -C "$tmp"
-    "$tmp/install.sh" --image "$ref" --now
+    bash "$tmp/get.sh"
 }
 
 cmd=$1; shift
 if [ "$cmd" = install ]; then
     [ $# -le 1 ] || die "install takes one release: gh-vX.Y.Z_basalt-vA.B.C or latest"
     [[ ${1:-latest} =~ ^(gh-v[0-9]+\.[0-9]+\.[0-9]+_basalt-v[0-9]+\.[0-9]+\.[0-9]+|latest)$ ]] \
-        || die "install: '$1' is not a gh- release tag or latest (a rel- image is not attested: podman pull it and run ./install.sh --image)"
+        || die "install: '$1' is not a gh- release tag or latest (a rel- release is not attested, and has nothing to verify: run its own get.sh, from its page)"
     install_release "${1:-latest}"
     exit 0
 fi
@@ -135,6 +142,8 @@ packaging_version() {
     if grep -qxF "$version" <<< "$versions"; then
         version_new=''
         version_commit=$(git rev-parse "$version^{commit}")
+        git cat-file -e "$version_commit:.github/scripts/release-assets.sh" 2> /dev/null \
+            || die "$version is from before releases carried their own installer: release a newer version"
         return
     fi
     version_new=1
@@ -160,6 +169,11 @@ push_tags() {
     echo "pushed: ${refs[*]}"
 }
 
+# Whether the version's commit is main's HEAD here, and origin does not have it on main yet.
+main_unpushed() {
+    [ "$(git rev-parse --verify --quiet main || true)" = "$version_commit" ] && [ "$(git rev-list --count origin/main..main)" -gt 0 ]
+}
+
 # ---- start the workflow and follow it to the end ---------------------------------------------------------------------
 find_run() {   # the run of this dispatch: on this commit, newer than every run before it
     local head=$1 before=$2 url
@@ -171,11 +185,11 @@ find_run() {   # the run of this dispatch: on this commit, newer than every run 
     done
     return 1
 }
-run_and_follow() {   # [-f name=value ...]: start the workflow on origin's $branch and follow it to the end
-    local head out run_url run_id before rc=0 status
-    head=$(git rev-parse "origin/$branch")
+run_and_follow() {   # REF COMMIT [-f name=value ...]: start the workflow on origin's branch or tag REF, which is at COMMIT
+    local ref=$1 head=$2 out run_url run_id before rc=0 status
+    shift 2
     before=$(gh run list -R "$gh_repo" --workflow "$workflow" --limit 20 --json databaseId --jq '[.[].databaseId] | max // 0')
-    out=$(gh workflow run "$workflow" -R "$gh_repo" --ref "$branch" "$@" 2>&1) || die "cannot start the workflow: $out"
+    out=$(gh workflow run "$workflow" -R "$gh_repo" --ref "$ref" "$@" 2>&1) || die "cannot start the workflow: $out"
     run_url=$(grep -oE 'https://[^ ]+/actions/runs/[0-9]+' <<< "$out" | sed -n 1p || true)
     [ -n "$run_url" ] || run_url=$(find_run "$head" "$before") \
         || die "started the workflow but cannot find its run: gh run list --workflow $workflow"
@@ -189,9 +203,11 @@ run_and_follow() {   # [-f name=value ...]: start the workflow on origin's $bran
     status=$(gh run view "$run_id" -R "$gh_repo" --json status --jq .status || echo unknown)
     if [ "$status" != completed ]; then
         echo "stopped following; the run goes on: $run_url"
+        [ "$cmd" != publish ] || ! main_unpushed || echo "main is not pushed: once the release is out, git push origin main"
         exit 130
     fi
     gh run view "$run_id" -R "$gh_repo" --log-failed | tail -40 || true
+    [ "$cmd" != publish ] || ! main_unpushed || echo "main is not pushed: the same command again tries this version again, and pushes it then" >&2
     die "the run failed: $run_url"
 }
 
@@ -214,8 +230,9 @@ if [ "$cmd" = dry-run ]; then
     [ "$(git rev-parse HEAD)" = "$(git rev-parse "origin/$branch")" ] \
         || echo "  note: it builds origin/$branch as pushed, not your local HEAD ($(git rev-parse --short HEAD))"
     confirm "start it?"
-    run_and_follow -f dry_run=true -f basalt_release="$basalt_tag"
-    echo "dry run passed: the scan and the SBOM are the run's artifact (gh run download -n sbom-and-scan)"
+    run_and_follow "$branch" "$(git rev-parse "origin/$branch")" -f dry_run=true -f basalt_release="$basalt_tag"
+    echo "dry run passed: the run's artifacts are the scan and the SBOM (gh run download -n sbom-and-scan) and the files"
+    echo "an installation would run (-n release-files)"
     exit 0
 fi
 
@@ -228,7 +245,7 @@ if [ "$cmd" = publish ]; then
     echo "release $tag of $gh_repo"
     if [ -n "$version_new" ]; then
         echo "  version  $version, new: tagged on main's HEAD $(git rev-parse --short HEAD) \"$(git log --format=%s -1)\""
-        [ "$(git rev-list --count origin/main..HEAD)" -eq 0 ] || echo "           main is pushed first ($(git rev-list --count origin/main..HEAD) commit(s))"
+        [ "$(git rev-list --count origin/main..HEAD)" -eq 0 ] || echo "           main is pushed once the release is out ($(git rev-list --count origin/main..HEAD) commit(s))"
     else
         echo "  version  $version, as tagged ($(git rev-parse --short "$version_commit"))"
     fi
@@ -238,13 +255,17 @@ if [ "$cmd" = publish ]; then
     confirm "go ahead?"
     if [ -n "$version_new" ]; then
         git tag "$version" "$version_commit"
-        push_tags "$version" || { git tag -d "$version" > /dev/null; exit 1; }
+        git push --quiet origin "refs/tags/$version" || { git tag -d "$version" > /dev/null; die "cannot push the tag $version"; }
+        echo "pushed: refs/tags/$version"
     fi
-    branch=main
-    run_and_follow -f version="$version" -f basalt_release="$basalt_tag"
+    run_and_follow "$version" "$version_commit" -f basalt_release="$basalt_tag"
     git fetch --quiet origin --tags
     url=$(gh release view "$tag" -R "$gh_repo" --json url --jq .url) || die "the run passed but there is no release $tag"
     echo "released $tag: $url"
+    if main_unpushed; then
+        git push --quiet origin main || die "$tag is released, but main is not pushed: git push origin main"
+        echo "pushed: main"
+    fi
     if [ -n "$then_install" ]; then install_release "$tag"; else echo "install it here with: ./release.sh install $tag"; fi
     exit 0
 fi
@@ -252,7 +273,7 @@ fi
 # ---- local: rel- built here --------------------------------------------------------------------------------------------
 command -v podman > /dev/null || die "local needs podman"
 command -v jq > /dev/null || die "local needs jq"
-src=${BASALT_SRC:-$HOME/git/basalt}
+src=$(realpath -m "${BASALT_SRC:-$HOME/git/basalt}")
 basalt_commit=$(git -C "$src" rev-parse HEAD) || die "$src is not a git checkout (BASALT_SRC)"
 [ -z "$(git -C "$src" status --porcelain --untracked-files=no)" ] || die "$src has uncommitted changes: a release builds a clean commit"
 # The source repository is the checkout's own origin on GitHub (a fork of Basalt, or Basalt itself), and the commit
@@ -300,13 +321,19 @@ echo "           (ctest, the CPU- and the GPU-labelled half, on this machine's c
 echo "           second). A failed test stops the release, but for an engine test analysed as not critical"
 echo "           (test/noncritical), which the release notes name."
 echo "           Then scan it and write its SBOM, push $image_remote:$tag (not attested, :latest untouched), push the"
-echo "           git tag(s), create the GitHub pre-release $tag, switch the units here"
+echo "           git tag(s), create the GitHub pre-release $tag, install it here from there"
 confirm "go ahead?"
+
+# From here on, all of this repository that goes into the release or judges it is the version's commit, in a work tree
+# of its own: what changes in this checkout meanwhile, or lies in it untracked, stays out. The cleanup removes it.
+scan_dir=$(mktemp -d)
+git worktree add --quiet --detach "$scan_dir/version" "$version_commit" || die "cannot check out $version"
+cd "$scan_dir/version"
 
 # A release takes the newest bases (the distroless runtime's fixes come only with a newer base: it cannot be upgraded in
 # place), Debian's fixes and the newest Python packages as of now, not as of the day's first build.
 refresh="release-$(date -u +%Y%m%dT%H%M%SZ)"
-VERSION=$tag IMAGE_SOURCE="https://github.com/$gh_repo" REFRESH="$refresh" PULL=newer ./build.sh
+VERSION=$tag IMAGE_SOURCE="https://github.com/$gh_repo" REFRESH="$refresh" PULL=newer BASALT_SRC="$src" ./build.sh
 
 # Basalt's server tests as Basalt's CI runs them (pytest with its conftest, -n auto --dist worksteal), in this image:
 # the test stage is the image just built plus pytest, pytest-xdist and the two programs some tests start, Node.js and
@@ -314,8 +341,7 @@ VERSION=$tag IMAGE_SOURCE="https://github.com/$gh_repo" REFRESH="$refresh" PULL=
 # are the commit's, and the only programs of Basalt they get are this image's, built a moment ago: test/image.sh
 # hands them an export of the commit, not the checkout, where an earlier build may have left an engine. Nothing is
 # published unless they pass; the test image is removed afterwards.
-scan_dir=$(mktemp -d)
-VERSION=$tag IMAGE_SOURCE="https://github.com/$gh_repo" REFRESH="$refresh" PULL=never TARGET=test ./build.sh \
+VERSION=$tag IMAGE_SOURCE="https://github.com/$gh_repo" REFRESH="$refresh" PULL=never TARGET=test BASALT_SRC="$src" ./build.sh \
     > "$scan_dir/test-build.txt" 2>&1 \
     || { tail -20 "$scan_dir/test-build.txt" >&2; die "cannot build the test image: nothing published"; }
 echo "testing: Basalt's server tests in the image (pytest -n auto, as Basalt's CI)"
@@ -380,8 +406,9 @@ for attempt in 1 2 3; do
 done
 if [ -n "$logout_ghcr" ]; then podman logout ghcr.io > /dev/null 2>&1 || true; logout_ghcr=''; fi
 digest=$(cat "$scan_dir/digest")
-echo "$image_remote@$digest" > "$scan_dir/image.txt"
 echo "pushed $image_remote:$tag ($digest)"
+.github/scripts/release-assets.sh "$scan_dir/assets" "$gh_repo" "$tag" "$image_remote@$digest" \
+    || die "cannot make the release's files: $image_remote:$tag is pushed, nothing is tagged"
 tags=("$tag")
 if [ -n "$version_new" ]; then git tag "$version" "$version_commit"; tags=("$version" "$tag"); fi
 git tag "$tag" "$version_commit"
@@ -391,7 +418,7 @@ push_tags "${tags[@]}" || { git tag -d "${tags[@]}" > /dev/null; exit 1; }
 # of release of one version are tags on one commit, so GitHub's compare shows no difference), the image by digest,
 # the SBOM, the fixable findings at release time.
 {
-    echo "**Basalt's main branch at ${basalt_commit:0:8}** ($basalt_version and later commits), compiled on a local build host with the newest Python packages. A pre-release: not built on GitHub and **not attested**. [\`get.sh\`](https://github.com/$gh_repo#install) does not install it: the official release is the one marked Latest."
+    echo "**Basalt's main branch at ${basalt_commit:0:8}** ($basalt_version and later commits), compiled on a local build host with the newest Python packages. A pre-release: not built on GitHub and **not attested**. [The install command](https://github.com/$gh_repo/blob/$tag/README.md#install) installs the official release, which is the one marked Latest; this one has a command of its own, below."
     echo
     echo "| At a glance | |"
     echo "| --- | --- |"
@@ -402,7 +429,7 @@ push_tags "${tags[@]}" || { git tag -d "${tags[@]}" > /dev/null; exit 1; }
     echo "| Python | 3.14.11, with each package Basalt lists at its newest release |"
     echo "| The other kind | gh- releases: Basalt's official release archive, built and attested on GitHub |"
     echo
-    echo "The gh- and rel- releases of one packaging version (here $version) are tags on the same commit of this repository, so GitHub's \"compare\" shows no difference between them: they differ in the image, not in this repository's files. [What the two kinds are](https://github.com/$gh_repo/blob/main/BUILD.md#releases)."
+    echo "The gh- and rel- releases of one packaging version (here $version) are tags on the same commit of this repository, so GitHub's \"compare\" shows no difference between them: they differ in the image, not in this repository's files. [What the two kinds are](https://github.com/$gh_repo/blob/$tag/BUILD.md#releases)."
     echo
     echo "Basalt at [${basalt_commit:0:10}](https://github.com/$src_repo/commit/$basalt_commit) (\"$basalt_subject\"), the main of $src_repo,"
     echo "compiled on a local build host by \`./release.sh local\` — **not built on GitHub and not attested** — and packaged by"
@@ -412,6 +439,7 @@ push_tags "${tags[@]}" || { git tag -d "${tags[@]}" > /dev/null; exit 1; }
     echo "| | |"
     echo "| --- | --- |"
     echo "| Image | \`$image_remote:$tag\` = \`$image_remote@$digest\` (also in \`image.txt\`) |"
+    echo "| Installer | \`get.sh\`, for this release alone; it fetches \`install.tar.gz\` (\`install.sh\` and the unit templates) from here |"
     echo "| SBOM | \`sbom.spdx.json\` (Syft, attached) |"
     echo "| Tests | Basalt's server tests in this image: $tests |"
     echo "| Engine tests | in this image, on the build host's card: $engine_tests. Skipped are the tests that need a model's pack, a second card or AVX-512 where the build host has none${engine_noncritical:+. Failed, and analysed as not critical for a user of this image ([the analyses](https://github.com/$gh_repo/tree/$version/test/noncritical)): $engine_noncritical} |"
@@ -424,12 +452,14 @@ push_tags "${tags[@]}" || { git tag -d "${tags[@]}" > /dev/null; exit 1; }
     echo "vulnerability data, with all findings, fixable or not, in the repository's Security tab (code scanning, tool"
     echo "Trivy, category trivy-image-rel); the SBOM lists every package."
     echo
-    echo "Run it on a host with this repository checked out (not attested: there is no provenance to verify):"
-    echo "\`podman pull $image_remote@$digest && ./install.sh --image $image_remote@$digest --now\`."
+    echo "Install this pre-release (not attested: there is no provenance to verify):"
+    echo "\`curl -fsSL https://github.com/$gh_repo/releases/download/$tag/get.sh | bash\`."
 } > "$scan_dir/notes.md"
 gh release create "$tag" -R "$gh_repo" --verify-tag --prerelease --latest=false \
     --title "Basalt main at ${basalt_commit:0:8} ($basalt_version+): built locally, not attested (packaging $version)" \
-    --notes-file "$scan_dir/notes.md" "$scan_dir/sbom.spdx.json" "$scan_dir/image.txt" \
+    --notes-file "$scan_dir/notes.md" "$scan_dir/sbom.spdx.json" "$scan_dir"/assets/{get.sh,install.tar.gz,image.txt} \
     || die "$image_remote:$tag and the tag $tag are published, but the GitHub pre-release failed (gh release create $tag --verify-tag --prerelease --latest=false ...)"
-./install.sh --image "localhost/basalt:$tag" --now
+fetch_get_sh "$tag"                                 # installed here as anybody would: from the release, not this checkout
+cmp "$tmp/get.sh" "$scan_dir/assets/get.sh" || die "the get.sh of $tag on GitHub is not the one made here"
+bash "$tmp/get.sh" || die "$tag is released, but not installed here (the lines above)"
 echo "released $tag: running here, $image_remote:$tag, and $(gh release view "$tag" -R "$gh_repo" --json url --jq .url)"
