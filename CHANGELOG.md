@@ -8,6 +8,47 @@ tag of this repository; a release carries it together with the Basalt inside, as
 Every version gets its entry in the commit that it is tagged on: `release.sh` does not tag a new version without
 one.
 
+## v0.6.0 (2026-12-27)
+
+The install command has a new address, the one in `README.md`. The old one, `get.sh` on the branch `main`, installs
+nothing any more and names the new one. An installation that is there keeps its models, configuration, key and
+options when the new command runs.
+
+Added
+
+- Every release carries the files that install it: `get.sh`, made for that release alone, `install.tar.gz`
+  (`install.sh` and the unit templates) and `image.txt`. An installation runs these and takes nothing from the
+  repository, neither from `main` nor from a tag.
+- rel- pre-releases have a `get.sh` of their own as well. It warns that the pre-release is not attested.
+- The release workflow attests these files too: `gh attestation verify get.sh --repo devitops-com/basalt-podman`
+  checks a downloaded installer.
+- Image input for new installations: `get.sh` asks Basalt whether the model reads images and then writes
+  `"vision": "dynamic"` into the new `basalt_config.json`. A `basalt_config.json` that exists is left as it is;
+  `CLIENTS.md` has a section on images, with the line to add and what each coding agent needs.
+
+Changed
+
+- `get.sh` installs the release it came with and no other. Its option `--release` and the variable
+  `BASALT_PODMAN_REPO` are gone: another release, or a fork's, has its own `get.sh`. `README.md` says how to
+  install the releases up to v0.5.2, which have none.
+- A release is made by the tag of its packaging version alone: the release workflow, its scripts and the attached
+  files come from that tag. The daily run on `main` only looks for a new Basalt release and starts the workflow on
+  the tag. The attestations of new images name the tag, where those up to v0.5.2 name `main`.
+- `release.sh publish` pushes `main` once the release is out, and no longer before it.
+- `release.sh local` builds, tests and packages from a work tree of the version's commit, and installs the
+  pre-release from its own files at the end. `release.sh install` verifies the release's `get.sh` as well as its
+  image, and runs that `get.sh`.
+- `make get` runs the `get.sh` of the release `RELEASE`, and nothing of the checkout.
+- What the installer and the release pages link to in the documentation is the release's tag, no longer `main`.
+
+Fixed
+
+- The image that `get.sh` pulls has the release's tag in podman. It was listed as `<none>` before.
+- The `install.sh` that `get.sh` leaves on the machine runs the release's image by default. Without `--image` it
+  looked for a locally built one before, and stopped where there was none.
+- The configurations in `CLIENTS.md` for OpenCode, pi and the DeepSeek Harness declare image input. Without that,
+  these agents do not send images.
+
 ## v0.5.2 (2026-12-19)
 
 Added
